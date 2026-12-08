@@ -1,11 +1,11 @@
 {
   "id": "knowledge",
   "name": "知识库",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "对齐 Dify 架构的企业级 RAG 知识库插件：支持通用/父子/Q&A 分段、高质量与经济双索引、可插拔向量后端、多源导入（文件/飞书/GitLab/网页/外部知识库）、召回测试、元数据过滤、平台 MCP 工具与 AI 对话联动。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-knowledge",
-  "icon": "icon-[ri--book-open-line]",
+  "icon": "_assets/icon.svg",
   "category": "ai",
   "tags": [
     "knowledge",
