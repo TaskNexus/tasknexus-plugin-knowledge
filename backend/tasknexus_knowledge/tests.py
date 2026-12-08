@@ -431,6 +431,25 @@ class KnowledgePluginTests(TestCase):
         self.assertFalse(search_rpc["result"]["isError"])
         search_payload = json.loads(search_rpc["result"]["content"][0]["text"])
         self.assertEqual(len(search_payload["records"]), 1)
+        first_record = search_payload["records"][0]
+        self.assertIn("document_id", first_record)
+        self.assertIn("document_name", first_record)
+        self.assertIn("content", first_record)
+        self.assertNotIn("child_chunks", first_record)
+        self.assertNotIn("metadata", first_record)
+
+        truncated_rpc, _ = _dispatch_rpc_sync(
+            lease,
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "knowledge_search", "arguments": {"query": "MCP 租约", "max_chars": 200}},
+            },
+        )
+        self.assertFalse(truncated_rpc["result"]["isError"])
+        truncated_payload = json.loads(truncated_rpc["result"]["content"][0]["text"])
+        self.assertEqual(len(truncated_payload["records"]), 1)
 
         forbidden_rpc, _ = _dispatch_rpc_sync(
             lease,

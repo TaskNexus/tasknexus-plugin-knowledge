@@ -17,6 +17,10 @@ JSONRPC_METHOD_NOT_FOUND = -32601
 JSONRPC_INVALID_PARAMS = -32602
 JSONRPC_INTERNAL_ERROR = -32603
 PROTOCOL_VERSION = "2024-11-05"
+DEFAULT_SEARCH_TOP_K = 3
+DEFAULT_SEARCH_MAX_CHARS = 1200
+MAX_SEARCH_MAX_CHARS = 6000
+MIN_SEARCH_MAX_CHARS = 200
 
 TOOLS_DEFINITION = [
     {
@@ -36,8 +40,9 @@ TOOLS_DEFINITION = [
             "properties": {
                 "query": {"type": "string", "description": "Search query text."},
                 "dataset_id": {"type": "string", "description": "Optional bound dataset UUID to restrict search."},
-                "top_k": {"type": "integer", "description": "Maximum chunks to return (1-20)."},
+                "top_k": {"type": "integer", "description": "Maximum chunks to return (1-20, default 3)."},
                 "score_threshold": {"type": "number", "description": "Optional minimum relevance score (0-1)."},
+                "max_chars": {"type": "integer", "description": "Optional maximum characters per chunk content (200-6000, default 1200)."},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -67,6 +72,29 @@ def _extract_bearer(request) -> str:
     return ""
 
 
+def _compact_search_record(record: dict[str, Any], max_chars: int) -> dict[str, Any]:
+    raw_content = str(record.get("content") or "")
+    truncated = len(raw_content) > max_chars
+    content = (
+        f"{raw_content[:max_chars]}...（已截断，完整内容请调用 knowledge_read_document）"
+        if truncated
+        else raw_content
+    )
+    compact: dict[str, Any] = {
+        "document_id": str(record.get("document_id") or ""),
+        "document_name": str(record.get("document_name") or ""),
+        "position": record.get("position"),
+        "score": round(float(record.get("score") or 0.0), 4),
+        "content": content,
+    }
+    answer = str(record.get("answer") or "").strip()
+    if answer:
+        compact["answer"] = answer[:max_chars]
+    if truncated:
+        compact["truncated"] = True
+    return compact
+
+
 def _execute_tool(lease: KnowledgeMcpLease, tool_name: str, arguments: dict[str, Any]) -> Any:
     bound_ids = [str(item) for item in (lease.dataset_ids or [])]
     if tool_name == "knowledge_list_bound":
@@ -94,7 +122,11 @@ def _execute_tool(lease: KnowledgeMcpLease, tool_name: str, arguments: dict[str,
             target_ids = [requested_dataset]
         else:
             target_ids = bound_ids
-        top_k = max(1, min(20, int(arguments.get("top_k") or 5)))
+        top_k = max(1, min(20, int(arguments.get("top_k") or DEFAULT_SEARCH_TOP_K)))
+        max_chars = max(
+            MIN_SEARCH_MAX_CHARS,
+            min(MAX_SEARCH_MAX_CHARS, int(arguments.get("max_chars") or DEFAULT_SEARCH_MAX_CHARS)),
+        )
         raw_threshold = arguments.get("score_threshold")
         score_threshold = float(raw_threshold) if raw_threshold not in (None, "") else None
         records = retrieve_datasets(
@@ -105,7 +137,10 @@ def _execute_tool(lease: KnowledgeMcpLease, tool_name: str, arguments: dict[str,
             score_threshold=score_threshold,
             source=KnowledgeQueryLog.SOURCE_MCP,
         )
-        return {"query": query, "records": records}
+        return {
+            "query": query,
+            "records": [_compact_search_record(item, max_chars) for item in records],
+        }
 
     if tool_name == "knowledge_read_document":
         document_id = str(arguments.get("document_id") or "").strip()
@@ -168,7 +203,7 @@ def _dispatch_rpc_sync(lease: KnowledgeMcpLease, payload: dict[str, Any]) -> tup
                 "id": request_id,
                 "result": {
                     "content": [
-                        {"type": "text", "text": json.dumps(data, ensure_ascii=False)},
+                        {"type": "text", "text": json.dumps(data, ensure_ascii=False, separators=(",", ":"))},
                     ],
                     "isError": False,
                 },
