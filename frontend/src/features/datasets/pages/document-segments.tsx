@@ -267,7 +267,7 @@ export default function DocumentSegmentsPage() {
                               className="flex items-start justify-between gap-2 rounded-lg bg-[var(--color-surface-subtle)] px-3 py-2 text-xs"
                             >
                               <div className="min-w-0">
-                                <span className="mr-1.5 font-mono text-[var(--color-accent)]">
+                                <span className="mr-1.5 tabular-nums text-[var(--color-accent)]">
                                   C-{child.position}
                                 </span>
                                 <span className="whitespace-pre-wrap">{child.content}</span>

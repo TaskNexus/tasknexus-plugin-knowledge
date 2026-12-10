@@ -643,7 +643,7 @@ export default function DatasetCreatePage() {
                               )
                             }
                           />
-                          <span className="font-mono text-xs">{entry.path}</span>
+                          <span className="text-xs">{entry.path}</span>
                         </label>
                       ))}
                     </div>

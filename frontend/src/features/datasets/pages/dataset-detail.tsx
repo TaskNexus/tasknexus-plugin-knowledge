@@ -354,7 +354,7 @@ export default function DatasetDetailPage() {
               <div className="font-medium text-[var(--color-text-secondary)]">知识库概览</div>
               <div>模式：{dataset.indexing_technique === 'high_quality' ? '高质量' : '经济模式'}</div>
               <div>跨项目共享：{dataset.is_shared ? '已开启' : '未开启'}</div>
-              <div className="break-all font-mono text-[11px]">ID: {dataset.id}</div>
+              <div className="break-all text-[11px]">ID: {dataset.id}</div>
             </div>
           </div>
 
@@ -705,7 +705,7 @@ export default function DatasetDetailPage() {
                                     key={child.id}
                                     className="rounded-md bg-[var(--color-accent-soft)] px-2.5 py-1.5 text-xs"
                                   >
-                                    <span className="mr-2 font-mono text-[11px] font-semibold">
+                                    <span className="mr-2 tabular-nums text-[11px] font-semibold">
                                       [{child.score.toFixed(3)}]
                                     </span>
                                     <span>{child.content}</span>
