@@ -71,9 +71,16 @@ class KnowledgePlugin(TaskNexusPlugin):
         return build_knowledge_mcp_tools()
 
     def get_services(self) -> dict[str, Any]:
-        from .services import get_mcp_lease_service, get_retrieval_service
+        from .services import (
+            cleanup_knowledge_run,
+            get_ai_context_provider,
+            get_mcp_lease_service,
+            get_retrieval_service,
+        )
 
         return {
             "knowledge.retrieval": get_retrieval_service(),
             "knowledge.mcp": get_mcp_lease_service(),
+            "ai.context_provider.knowledge": get_ai_context_provider(),
+            "ai.run_cleanup.knowledge": cleanup_knowledge_run,
         }

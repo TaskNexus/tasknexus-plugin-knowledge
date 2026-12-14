@@ -482,3 +482,25 @@ class KnowledgePluginTests(TestCase):
         self.assertTrue(beta_project["knowledge_available"])
         self.assertEqual(len(beta_project["knowledge_datasets"]), 1)
         self.assertEqual(beta_project["knowledge_datasets"][0]["name"], "AI 共享知识库")
+        self.assertTrue(beta_project["context_providers"]["knowledge"]["available"])
+        self.assertEqual(beta_project["context_providers"]["knowledge"]["resources"][0]["name"], "AI 共享知识库")
+
+        from plugin_system.sdk.services import get_service
+
+        provider = get_service("ai.context_provider.knowledge")
+        cleanup = get_service("ai.run_cleanup.knowledge")
+        self.assertIsNotNone(provider)
+        self.assertIsNotNone(cleanup)
+        ds_id = beta_project["knowledge_datasets"][0]["id"]
+        prepared = provider.prepare_run(
+            user=self.dev_b,
+            project_id=self.project_b.id,
+            prompt="查询说明",
+            agent_meta={"supports_dynamic_mcp": True},
+            config={"dataset_ids": [ds_id], "retrieval_mode": "mcp"},
+            timeout_seconds=300,
+        )
+        self.assertEqual(prepared["mcp_servers"][0]["name"], "tasknexus-knowledge")
+        lease_id = prepared["cleanup_handlers"][0]["payload"]["lease_id"]
+        cleanup({"lease_id": lease_id})
+        self.assertIsNone(verify_mcp_lease(lease_id, prepared["mcp_servers"][0]["headers"]["Authorization"][7:]))

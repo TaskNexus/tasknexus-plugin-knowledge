@@ -149,3 +149,99 @@ def get_mcp_lease_service() -> dict[str, Any]:
         "create_lease": create_mcp_lease,
         "revoke_lease": revoke_mcp_lease,
     }
+
+
+def cleanup_knowledge_run(payload: dict[str, Any]) -> None:
+    lease_id = str(payload.get("lease_id") or "").strip()
+    if lease_id:
+        revoke_mcp_lease(lease_id)
+
+
+class KnowledgeAiContextProvider:
+    def list_project_resources(self, user, project_id: int) -> list[dict[str, Any]]:
+        return list_accessible_datasets_brief(user, project_id=project_id, include_shared=True)
+
+    def prepare_run(
+        self,
+        *,
+        user,
+        project_id: int,
+        prompt: str,
+        agent_meta: dict[str, Any],
+        config: dict[str, Any],
+        timeout_seconds: int,
+    ) -> dict[str, Any]:
+        raw_ids = config.get("dataset_ids")
+        if not isinstance(raw_ids, list):
+            return {}
+        dataset_ids = list(dict.fromkeys(str(item).strip() for item in raw_ids if str(item).strip()))
+        if not dataset_ids:
+            return {}
+        retrieval_mode = str(config.get("retrieval_mode") or "auto").strip()
+        if retrieval_mode not in {"auto", "mcp", "inject"}:
+            retrieval_mode = "auto"
+        use_mcp = retrieval_mode == "mcp" or (
+            retrieval_mode == "auto" and bool(agent_meta.get("supports_dynamic_mcp"))
+        )
+        if use_mcp:
+            lease = create_mcp_lease(
+                user=user,
+                project_id=project_id,
+                dataset_ids=dataset_ids,
+                ttl_seconds=int(timeout_seconds) + 600,
+            )
+            return {
+                "mcp_servers": [
+                    {
+                        "name": "tasknexus-knowledge",
+                        "transport": "http",
+                        "url": lease["endpoint"],
+                        "headers": {"Authorization": f"Bearer {lease['token']}"},
+                    }
+                ],
+                "cleanup_handlers": [
+                    {
+                        "handler": "knowledge",
+                        "payload": {"lease_id": lease["lease_id"]},
+                    }
+                ],
+                "meta": {
+                    "knowledge_mcp_lease_id": lease["lease_id"],
+                    "knowledge_dataset_ids": lease["dataset_ids"],
+                },
+            }
+        top_k = int(config.get("top_k") or 5)
+        retrieval_result = retrieve_for_service(
+            user=user,
+            dataset_ids=dataset_ids,
+            query=prompt,
+            top_k=max(1, min(top_k, 20)),
+            source=KnowledgeQueryLog.SOURCE_AI_CHAT,
+        )
+        records = retrieval_result.get("records") or []
+        if not records:
+            return {}
+        context_text = str(retrieval_result.get("context_text") or "").strip()
+        return {
+            "prompt_prefix": f"{context_text}\n\n---\n用户问题：" if context_text else "",
+            "citations": [
+                {
+                    "dataset_id": item.get("dataset_id", ""),
+                    "dataset_name": item.get("dataset_name", ""),
+                    "document_id": item.get("document_id", ""),
+                    "document_name": item.get("document_name", ""),
+                    "segment_id": item.get("segment_id", ""),
+                    "position": item.get("position", 0),
+                    "score": item.get("score", 0.0),
+                    "content": str(item.get("content") or "")[:400],
+                }
+                for item in records
+            ],
+            "meta": {
+                "knowledge_dataset_ids": dataset_ids,
+            },
+        }
+
+
+def get_ai_context_provider() -> KnowledgeAiContextProvider:
+    return KnowledgeAiContextProvider()
