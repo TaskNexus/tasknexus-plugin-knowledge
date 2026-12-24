@@ -595,6 +595,7 @@ export function GeneralKnowledgeSection({ onDirtyChange }: PluginGeneralSettings
           />
         </SettingsSection>
 
+        <div className="grid grid-cols-1 items-start gap-5 2xl:grid-cols-2">
         <SettingsSection
           icon="icon-[ri--sparkling-line]"
           iconTone="accent"
@@ -1176,6 +1177,7 @@ export function GeneralKnowledgeSection({ onDirtyChange }: PluginGeneralSettings
             </div>
           )}
         </SettingsSection>
+        </div>
 
         <SettingsSection
           icon="icon-[ri--shield-keyhole-line]"
