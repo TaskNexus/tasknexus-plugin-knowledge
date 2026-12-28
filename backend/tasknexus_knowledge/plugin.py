@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from plugin_system.base import (
+    PluginCleanupProvider,
     PluginMcpTool,
     PluginPermissionGroup,
     PluginUrlMount,
@@ -69,6 +70,11 @@ class KnowledgePlugin(TaskNexusPlugin):
         from .mcp_tools import build_knowledge_mcp_tools
 
         return build_knowledge_mcp_tools()
+
+    def get_cleanup_providers(self) -> list[PluginCleanupProvider]:
+        from .cleanup import build_knowledge_cleanup_providers
+
+        return build_knowledge_cleanup_providers()
 
     def get_services(self) -> dict[str, Any]:
         from .services import (
