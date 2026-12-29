@@ -15,6 +15,7 @@ from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from plugin_system.sdk.avatars import get_user_avatar_url
 from users.display import get_user_display_name
 from users.models import User
 
@@ -317,6 +318,7 @@ class DatasetPermissionsView(APIView):
                         "id": member.user_id,
                         "username": member.user.username,
                         "display_name": get_user_display_name(member.user),
+                        "avatar_url": get_user_avatar_url(member.user),
                         "role": member.role,
                     }
                     for member in members

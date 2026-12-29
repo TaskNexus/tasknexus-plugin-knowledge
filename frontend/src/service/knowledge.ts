@@ -96,7 +96,7 @@ export interface KnowledgeDataset {
   word_count: number
   external_knowledge_info: ExternalKnowledgeInfo | null
   can_manage: boolean
-  created_by: { id: number; username: string; display_name: string }
+  created_by: { id: number; username: string; display_name: string; avatar_url?: string }
   created_at: string
   updated_at: string
   reindexing?: boolean
@@ -124,7 +124,7 @@ export interface KnowledgeDocument {
   segment_count: number
   hit_count: number
   process_rule: { id: string; mode: string; rules: ProcessRuleConfig['rules']; created_at: string } | null
-  created_by: { id: number; username: string; display_name: string }
+  created_by: { id: number; username: string; display_name: string; avatar_url?: string }
   last_synced_at: string | null
   completed_at: string | null
   created_at: string
@@ -208,6 +208,7 @@ export interface QueryLogItem {
   hit_count: number
   latency_ms: number
   created_by: string
+  created_by_avatar_url?: string
   created_at: string
 }
 
@@ -283,7 +284,13 @@ export const knowledgeApi = {
         permission: DatasetPermission
         is_shared: boolean
         selected_user_ids: number[]
-        project_members: Array<{ id: number; username: string; display_name: string; role: string }>
+        project_members: Array<{
+          id: number
+          username: string
+          display_name: string
+          avatar_url?: string
+          role: string
+        }>
       }>(`/api/knowledge/datasets/${datasetId}/permissions/`)
       .then((response) => response.data),
 

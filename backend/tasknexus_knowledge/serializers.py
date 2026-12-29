@@ -4,6 +4,7 @@ from typing import Any
 
 from django.db.models import Sum
 from projects.models import Project
+from plugin_system.sdk.avatars import get_user_avatar_url
 from users.display import get_user_display_name
 
 from .models import (
@@ -65,6 +66,7 @@ def serialize_dataset(dataset: KnowledgeDataset, *, user=None, project_name_map:
             "id": dataset.created_by_id,
             "username": dataset.created_by.username,
             "display_name": get_user_display_name(dataset.created_by),
+            "avatar_url": get_user_avatar_url(dataset.created_by),
         },
         "created_at": dataset.created_at.isoformat(),
         "updated_at": dataset.updated_at.isoformat(),
@@ -111,6 +113,7 @@ def serialize_document(document: KnowledgeDocument) -> dict[str, Any]:
             "id": document.created_by_id,
             "username": document.created_by.username,
             "display_name": get_user_display_name(document.created_by),
+            "avatar_url": get_user_avatar_url(document.created_by),
         },
         "last_synced_at": document.last_synced_at.isoformat() if document.last_synced_at else None,
         "completed_at": document.completed_at.isoformat() if document.completed_at else None,
@@ -185,6 +188,7 @@ def serialize_query_log(query_log: KnowledgeQueryLog) -> dict[str, Any]:
         "hit_count": query_log.hit_count,
         "latency_ms": query_log.latency_ms,
         "created_by": get_user_display_name(query_log.created_by) if query_log.created_by else "",
+        "created_by_avatar_url": get_user_avatar_url(query_log.created_by),
         "created_at": query_log.created_at.isoformat(),
     }
 

@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router'
 import {
+  Avatar,
   Badge,
   Button,
   Checkbox,
@@ -750,19 +751,28 @@ export default function DatasetDetailPage() {
                     {editPermission === 'partial_members' && permissionsQuery.data && (
                       <Field label="选择授权成员">
                         <div className="grid grid-cols-2 gap-2 rounded-lg border border-[var(--color-border)] p-3 md:grid-cols-3">
-                          {permissionsQuery.data.project_members.map((member) => (
-                            <label key={member.id} className="flex items-center gap-2 text-sm">
-                              <Checkbox
-                                checked={selectedMemberIds.includes(member.id)}
-                                onChange={(checked) =>
-                                  setSelectedMemberIds((prev) =>
-                                    checked ? [...prev, member.id] : prev.filter((id) => id !== member.id),
-                                  )
-                                }
-                              />
-                              <span>{member.display_name || member.username}</span>
-                            </label>
-                          ))}
+                          {permissionsQuery.data.project_members.map((member) => {
+                            const memberName = member.display_name || member.username
+                            return (
+                              <label key={member.id} className="flex items-center gap-2 text-sm">
+                                <Checkbox
+                                  checked={selectedMemberIds.includes(member.id)}
+                                  onChange={(checked) =>
+                                    setSelectedMemberIds((prev) =>
+                                      checked ? [...prev, member.id] : prev.filter((id) => id !== member.id),
+                                    )
+                                  }
+                                />
+                                <Avatar
+                                  name={memberName}
+                                  src={member.avatar_url}
+                                  size={20}
+                                  className="rounded-full"
+                                />
+                                <span className="truncate">{memberName}</span>
+                              </label>
+                            )
+                          })}
                         </div>
                       </Field>
                     )}
