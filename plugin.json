@@ -1,7 +1,7 @@
 {
   "id": "knowledge",
   "name": "知识库",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "对齐 Dify 架构的企业级 RAG 知识库插件：支持通用/父子/Q&A 分段、高质量与经济双索引、可插拔向量后端、多源导入（文件/飞书/GitLab/网页/外部知识库）、召回测试、元数据过滤、平台 MCP 工具与 AI 对话联动。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-knowledge",
@@ -37,42 +37,158 @@
     "knowledge.view": "REPORTER",
     "knowledge.manage": "DEVELOPER"
   },
+  "permission_groups": [
+    {
+      "key": "knowledge",
+      "label_zh": "知识库",
+      "label_en": "Knowledge Base",
+      "permissions": [
+        {
+          "key": "knowledge.view",
+          "default_role": "REPORTER",
+          "label_zh": "查看与检索知识库",
+          "label_en": "View and retrieve knowledge bases"
+        },
+        {
+          "key": "knowledge.manage",
+          "default_role": "DEVELOPER",
+          "label_zh": "创建、维护与同步知识库",
+          "label_en": "Create, manage, and sync knowledge bases"
+        }
+      ]
+    }
+  ],
   "services": [
     "knowledge.retrieval",
     "knowledge.mcp",
-    "ai.context_provider.knowledge"
+    "ai.context_provider.knowledge",
+    "ai.run_cleanup.knowledge"
   ],
   "api_mounts": [
     "/api/knowledge",
     "/api/public/knowledge",
     "/api/stream/knowledge"
   ],
+  "anonymous_routes": [
+    "/api/stream/knowledge/mcp"
+  ],
+  "pat_only_routes": [
+    "/api/public/knowledge/retrieval"
+  ],
+  "cleanup_providers": [
+    {
+      "key": "query_logs",
+      "name_zh": "知识库检索与召回日志",
+      "name_en": "Knowledge Retrieval Query Logs",
+      "description_zh": "清理超过保留天数的召回测试、AI 对话与 MCP 检索日志记录。",
+      "description_en": "Delete historical hit-testing, AI chat, and MCP retrieval query logs past retention.",
+      "default_enabled": true,
+      "default_retention_days": 90,
+      "min_retention_days": 7,
+      "max_retention_days": 3650,
+      "supports_keep_min": false,
+      "default_keep_min": 0,
+      "min_keep_min": 0,
+      "max_keep_min": 10000,
+      "keep_min_label_zh": "",
+      "keep_min_label_en": "",
+      "guard_note_zh": "仅清理历史查询日志，不影响知识库文档、分段与向量索引。",
+      "guard_note_en": "Only deletes historical query logs; documents, segments, and vectors remain untouched."
+    },
+    {
+      "key": "expired_mcp_leases",
+      "name_zh": "过期知识库 MCP 临时租约",
+      "name_en": "Expired Knowledge MCP Leases",
+      "description_zh": "清理已过期或已吊销且超过宽限天数的知识库 MCP 临时访问令牌记录。",
+      "description_en": "Delete expired or revoked temporary Knowledge MCP lease records past grace period.",
+      "default_enabled": true,
+      "default_retention_days": 7,
+      "min_retention_days": 1,
+      "max_retention_days": 365,
+      "supports_keep_min": false,
+      "default_keep_min": 0,
+      "min_keep_min": 0,
+      "max_keep_min": 10000,
+      "keep_min_label_zh": "",
+      "keep_min_label_en": "",
+      "guard_note_zh": "仍在有效期内的未吊销租约绝不会被清理。",
+      "guard_note_en": "Active unexpired MCP leases are never deleted."
+    }
+  ],
   "mcp_tools": [
     {
       "name": "knowledge_list",
-      "description": "列出当前项目可用知识库",
+      "description": "List TaskNexus knowledge bases (datasets) accessible to the current user, including project and cross-project shared knowledge bases.",
       "input_schema": {
-        "type": "object"
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer"
+          },
+          "include_shared": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
       }
     },
     {
       "name": "knowledge_retrieve",
-      "description": "在知识库中执行语义与关键词混合检索",
+      "description": "Retrieve relevant chunks from one or more TaskNexus knowledge bases using semantic, full-text, or hybrid search with optional metadata filters.",
       "input_schema": {
         "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "dataset_id": {
+            "type": "string"
+          },
+          "dataset_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "project_id": {
+            "type": "integer"
+          },
+          "top_k": {
+            "type": "integer"
+          },
+          "score_threshold": {
+            "type": "number"
+          },
+          "metadata_conditions": {
+            "type": "object"
+          }
+        },
         "required": [
           "query"
-        ]
+        ],
+        "additionalProperties": false
       }
     },
     {
       "name": "knowledge_get_document",
-      "description": "获取指定知识库文档完整正文与分段",
+      "description": "Read segments and metadata of a specific knowledge base document by document_id.",
       "input_schema": {
         "type": "object",
+        "properties": {
+          "document_id": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
         "required": [
           "document_id"
-        ]
+        ],
+        "additionalProperties": false
       }
     }
   ]

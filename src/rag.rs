@@ -2,11 +2,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
+
+use crate::config::RuntimeGlobalConfig;
+use crate::vector_store::{VectorStore, embed_texts_with_cache, retrieve_external_dataset};
+
+const DEFAULT_SEPARATORS: &[&str] = &["\n\n", "\n", "。", ". ", " ", ""];
 
 const STOPWORDS: &[&str] = &[
     "的", "了", "在", "是", "我", "有", "和", "就", "不", "人", "都", "一", "一个", "上", "也",
@@ -89,24 +95,24 @@ pub fn split_text_chunks(
     if overlap >= chunk_size {
         return Err("重叠长度必须小于分块长度".to_string());
     }
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
+    let characters: Vec<char> = text.chars().collect();
+    if characters.is_empty() {
         return Ok(Vec::new());
     }
     let step = chunk_size - overlap;
     let mut chunks = Vec::new();
     let mut start = 0usize;
     let mut index = 0usize;
-    while start < chars.len() {
-        let end = (start + chunk_size).min(chars.len());
-        let content: String = chars[start..end].iter().collect();
+    while start < characters.len() {
+        let end = (start + chunk_size).min(characters.len());
+        let content: String = characters[start..end].iter().collect();
         chunks.push(TextChunk {
             index,
             content,
             char_start: start,
             char_end: end,
         });
-        if end == chars.len() {
+        if end == characters.len() {
             break;
         }
         start += step;
@@ -115,7 +121,7 @@ pub fn split_text_chunks(
     Ok(chunks)
 }
 
-fn decode_separator(raw_separator: &str) -> String {
+pub fn decode_separator(raw_separator: &str) -> String {
     raw_separator
         .replace("\\r\\n", "\n")
         .replace("\\n", "\n")
@@ -224,81 +230,222 @@ pub fn normalize_process_rule(raw_rule: Option<&Value>, doc_form: &str) -> Value
     })
 }
 
-fn split_with_separator(
-    text: &str,
-    separator: &str,
+pub struct FixedRecursiveTextSplitter {
+    fixed_separator: String,
     chunk_size: usize,
     chunk_overlap: usize,
-) -> Vec<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    let decoded = decode_separator(separator);
-    let raw_parts: Vec<&str> = if decoded.is_empty() {
-        vec![trimmed]
-    } else {
-        trimmed
-            .split(&decoded)
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .collect()
-    };
-
-    let mut chunks = Vec::new();
-    let mut buffer = String::new();
-    for part in raw_parts {
-        let part_len = part.chars().count();
-        if part_len > chunk_size {
-            if !buffer.trim().is_empty() {
-                chunks.push(buffer.trim().to_string());
-                buffer.clear();
-            }
-            if let Ok(sub_chunks) = split_text_chunks(part, chunk_size, chunk_overlap) {
-                for item in sub_chunks {
-                    let piece = item.content.trim();
-                    if !piece.is_empty() {
-                        chunks.push(piece.to_string());
-                    }
-                }
-            }
-            continue;
-        }
-        let current_len = buffer.chars().count();
-        let joiner_len = if buffer.is_empty() {
-            0
-        } else {
-            decoded.chars().count()
-        };
-        if !buffer.is_empty() && current_len + joiner_len + part_len > chunk_size {
-            chunks.push(buffer.trim().to_string());
-            if chunk_overlap > 0 {
-                let tail: String = buffer
-                    .chars()
-                    .rev()
-                    .take(chunk_overlap)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                buffer = tail.trim().to_string();
-            } else {
-                buffer.clear();
-            }
-        }
-        if !buffer.is_empty() && !decoded.is_empty() {
-            buffer.push_str(&decoded);
-        }
-        buffer.push_str(part);
-    }
-    if !buffer.trim().is_empty() {
-        chunks.push(buffer.trim().to_string());
-    }
-    chunks
+    separators: Vec<String>,
 }
 
-pub fn split_into_prepared_segments(
-    raw_text: &str,
+impl FixedRecursiveTextSplitter {
+    pub fn new(fixed_separator: &str, chunk_size: usize, chunk_overlap: usize) -> Self {
+        let clamped_size = chunk_size.max(50);
+        let clamped_overlap = chunk_overlap.min(clamped_size - 1);
+        Self {
+            fixed_separator: decode_separator(fixed_separator),
+            chunk_size: clamped_size,
+            chunk_overlap: clamped_overlap,
+            separators: DEFAULT_SEPARATORS
+                .iter()
+                .map(|separator| (*separator).to_string())
+                .collect(),
+        }
+    }
+
+    pub fn split_text(&self, text: &str) -> Vec<String> {
+        if text.trim().is_empty() {
+            return Vec::new();
+        }
+        let initial_parts: Vec<&str> = if self.fixed_separator.is_empty() {
+            vec![text]
+        } else {
+            text.split(&self.fixed_separator).collect()
+        };
+
+        let mut final_chunks = Vec::new();
+        let mut pending_parts: Vec<String> = Vec::new();
+        let mut pending_length = 0usize;
+        let joiner = self.fixed_separator.as_str();
+        let joiner_length = joiner.chars().count();
+
+        for part in initial_parts {
+            let stripped = part.trim();
+            if stripped.is_empty() {
+                continue;
+            }
+            let part_length = stripped.chars().count();
+            if part_length > self.chunk_size {
+                if !pending_parts.is_empty() {
+                    final_chunks.extend(self.merge_splits(&pending_parts, joiner));
+                    pending_parts.clear();
+                    pending_length = 0;
+                }
+                final_chunks.extend(self.recursive_split(stripped, &self.separators));
+            } else {
+                if !pending_parts.is_empty()
+                    && pending_length + part_length + joiner_length > self.chunk_size
+                {
+                    final_chunks.extend(self.merge_splits(&pending_parts, joiner));
+                    pending_parts.clear();
+                    pending_length = 0;
+                }
+                pending_parts.push(stripped.to_string());
+                pending_length += part_length + joiner_length;
+            }
+        }
+        if !pending_parts.is_empty() {
+            final_chunks.extend(self.merge_splits(&pending_parts, joiner));
+        }
+
+        let mut cleaned_chunks = Vec::new();
+        for chunk in final_chunks {
+            let mut normalized = chunk.trim();
+            if let Some(rest) = normalized.strip_prefix('.') {
+                normalized = rest.trim();
+            } else if let Some(rest) = normalized.strip_prefix('。') {
+                normalized = rest.trim();
+            }
+            if !normalized.is_empty() {
+                cleaned_chunks.push(normalized.to_string());
+            }
+        }
+        cleaned_chunks
+    }
+
+    fn recursive_split(&self, text: &str, separators: &[String]) -> Vec<String> {
+        if text.chars().count() <= self.chunk_size {
+            return if text.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![text.to_string()]
+            };
+        }
+
+        let mut chosen_separator = String::new();
+        let mut remaining_separators: &[String] = &[];
+        for (index, candidate) in separators.iter().enumerate() {
+            if candidate.is_empty() {
+                chosen_separator.clear();
+                remaining_separators = &[];
+                break;
+            }
+            if text.contains(candidate.as_str()) {
+                chosen_separator = candidate.clone();
+                remaining_separators = &separators[index + 1..];
+                break;
+            }
+        }
+
+        if chosen_separator.is_empty() {
+            return self.split_by_characters(text);
+        }
+
+        let raw_parts: Vec<String> = if chosen_separator == " " {
+            let spaces = Regex::new(r" +").unwrap();
+            spaces.split(text).map(str::to_string).collect()
+        } else {
+            text.split(chosen_separator.as_str())
+                .map(str::to_string)
+                .collect()
+        };
+        let parts: Vec<String> = raw_parts
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .collect();
+
+        let mut good_splits = Vec::new();
+        let mut results = Vec::new();
+        for part in parts {
+            if part.chars().count() <= self.chunk_size {
+                good_splits.push(part);
+            } else {
+                if !good_splits.is_empty() {
+                    results.extend(self.merge_splits(&good_splits, &chosen_separator));
+                    good_splits.clear();
+                }
+                if !remaining_separators.is_empty() {
+                    results.extend(self.recursive_split(&part, remaining_separators));
+                } else {
+                    results.extend(self.split_by_characters(&part));
+                }
+            }
+        }
+        if !good_splits.is_empty() {
+            results.extend(self.merge_splits(&good_splits, &chosen_separator));
+        }
+        results
+    }
+
+    fn merge_splits(&self, splits: &[String], separator: &str) -> Vec<String> {
+        let mut chunks = Vec::new();
+        let mut current: Vec<String> = Vec::new();
+        let mut current_length = 0usize;
+        let separator_length = separator.chars().count();
+
+        for item in splits {
+            let item_length = item.chars().count();
+            let added_length = item_length + if current.is_empty() { 0 } else { separator_length };
+            if !current.is_empty() && current_length + added_length > self.chunk_size {
+                let joined = current.join(separator).trim().to_string();
+                if !joined.is_empty() {
+                    chunks.push(joined);
+                }
+                while !current.is_empty()
+                    && (current_length > self.chunk_overlap
+                        || (current_length + item_length + separator_length > self.chunk_size
+                            && current_length > 0))
+                {
+                    let removed = current.remove(0);
+                    let removed_length = removed.chars().count()
+                        + if current.is_empty() {
+                            0
+                        } else {
+                            separator_length
+                        };
+                    current_length = current_length.saturating_sub(removed_length);
+                }
+            }
+            let prefix_length = if current.is_empty() {
+                0
+            } else {
+                separator_length
+            };
+            current.push(item.clone());
+            current_length += item_length + prefix_length;
+        }
+
+        if !current.is_empty() {
+            let joined = current.join(separator).trim().to_string();
+            if !joined.is_empty() {
+                chunks.push(joined);
+            }
+        }
+        chunks
+    }
+
+    fn split_by_characters(&self, text: &str) -> Vec<String> {
+        let characters: Vec<char> = text.chars().collect();
+        let step = (self.chunk_size.saturating_sub(self.chunk_overlap)).max(1);
+        let mut chunks = Vec::new();
+        let mut start = 0usize;
+        while start < characters.len() {
+            let end = (start + self.chunk_size).min(characters.len());
+            let piece: String = characters[start..end].iter().collect();
+            let trimmed = piece.trim();
+            if !trimmed.is_empty() {
+                chunks.push(trimmed.to_string());
+            }
+            if end >= characters.len() {
+                break;
+            }
+            start += step;
+        }
+        chunks
+    }
+}
+
+pub fn split_texts_into_prepared_segments(
+    extracted_texts: &[String],
     doc_form: &str,
     process_rule: &Value,
     qa_pairs: &[(String, String)],
@@ -324,7 +471,7 @@ pub fn split_into_prepared_segments(
         let pairs: Vec<(String, String)> = if !qa_pairs.is_empty() {
             qa_pairs.to_vec()
         } else {
-            parse_qa_pairs(raw_text)
+            parse_qa_pairs(&extracted_texts.join("\n\n"))
         };
         for (index, (question, answer)) in pairs.into_iter().enumerate() {
             let clean_question = question.trim().to_string();
@@ -369,22 +516,38 @@ pub fn split_into_prepared_segments(
             .and_then(Value::as_u64)
             .unwrap_or(20) as usize;
 
-        let parent_texts = if parent_mode == "full_doc" {
-            let trimmed = raw_text.trim();
-            if trimmed.is_empty() {
+        let child_splitter =
+            FixedRecursiveTextSplitter::new(sub_separator, sub_max_tokens, sub_overlap);
+
+        let parent_texts: Vec<String> = if parent_mode == "full_doc" {
+            let joined = extracted_texts
+                .iter()
+                .map(|part| part.trim())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if joined.is_empty() {
                 Vec::new()
             } else {
-                vec![trimmed.to_string()]
+                vec![joined]
             }
         } else {
-            split_with_separator(raw_text, separator, max_tokens, overlap)
+            let parent_splitter = FixedRecursiveTextSplitter::new(separator, max_tokens, overlap);
+            let mut collected = Vec::new();
+            for block in extracted_texts {
+                collected.extend(parent_splitter.split_text(block));
+            }
+            collected
         };
 
         for (index, parent_content) in parent_texts.into_iter().enumerate() {
-            let mut raw_children =
-                split_with_separator(&parent_content, sub_separator, sub_max_tokens, sub_overlap);
+            let trimmed_parent = parent_content.trim().to_string();
+            if trimmed_parent.is_empty() {
+                continue;
+            }
+            let mut raw_children = child_splitter.split_text(&trimmed_parent);
             if raw_children.is_empty() {
-                raw_children.push(parent_content.clone());
+                raw_children.push(trimmed_parent.clone());
             }
             let child_chunks: Vec<PreparedChildChunk> = raw_children
                 .into_iter()
@@ -399,11 +562,11 @@ pub fn split_into_prepared_segments(
                 .collect();
             results.push(PreparedSegment {
                 position: (index + 1) as i32,
-                word_count: parent_content.chars().count() as i32,
-                tokens: estimate_token_count(&parent_content),
+                word_count: trimmed_parent.chars().count() as i32,
+                tokens: estimate_token_count(&trimmed_parent),
                 index_node_id: Uuid::now_v7().to_string(),
-                index_node_hash: compute_text_hash(&parent_content),
-                content: parent_content,
+                index_node_hash: compute_text_hash(&trimmed_parent),
+                content: trimmed_parent,
                 answer: String::new(),
                 child_chunks,
             });
@@ -414,30 +577,48 @@ pub fn split_into_prepared_segments(
         return results;
     }
 
-    for (index, chunk_content) in split_with_separator(raw_text, separator, max_tokens, overlap)
-        .into_iter()
-        .enumerate()
-    {
-        results.push(PreparedSegment {
-            position: (index + 1) as i32,
-            word_count: chunk_content.chars().count() as i32,
-            tokens: estimate_token_count(&chunk_content),
-            index_node_id: Uuid::now_v7().to_string(),
-            index_node_hash: compute_text_hash(&chunk_content),
-            content: chunk_content,
-            answer: String::new(),
-            child_chunks: Vec::new(),
-        });
-        if preview_limit.is_some_and(|limit| results.len() >= limit) {
-            break;
+    let splitter = FixedRecursiveTextSplitter::new(separator, max_tokens, overlap);
+    let mut position = 0i32;
+    for block in extracted_texts {
+        for chunk_content in splitter.split_text(block) {
+            position += 1;
+            results.push(PreparedSegment {
+                position,
+                word_count: chunk_content.chars().count() as i32,
+                tokens: estimate_token_count(&chunk_content),
+                index_node_id: Uuid::now_v7().to_string(),
+                index_node_hash: compute_text_hash(&chunk_content),
+                content: chunk_content,
+                answer: String::new(),
+                child_chunks: Vec::new(),
+            });
+            if preview_limit.is_some_and(|limit| results.len() >= limit) {
+                return results;
+            }
         }
     }
     results
 }
 
+pub fn split_into_prepared_segments(
+    raw_text: &str,
+    doc_form: &str,
+    process_rule: &Value,
+    qa_pairs: &[(String, String)],
+    preview_limit: Option<usize>,
+) -> Vec<PreparedSegment> {
+    let blocks = if raw_text.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![raw_text.to_string()]
+    };
+    split_texts_into_prepared_segments(&blocks, doc_form, process_rule, qa_pairs, preview_limit)
+}
+
 fn parse_qa_pairs(text: &str) -> Vec<(String, String)> {
+    let block_splitter = Regex::new(r"\n{2,}").unwrap();
     let mut pairs = Vec::new();
-    for block in text.trim().split("\n\n") {
+    for block in block_splitter.split(text.trim()) {
         let lines: Vec<&str> = block
             .lines()
             .map(str::trim)
@@ -447,14 +628,14 @@ fn parse_qa_pairs(text: &str) -> Vec<(String, String)> {
             continue;
         }
         let first = lines[0];
-        let question = strip_qa_prefix(first, &["Q:", "Q：", "问:", "问：", "Question:", "Question："]);
+        let question = strip_qa_prefix(
+            first,
+            &["Q:", "Q：", "问:", "问：", "Question:", "Question："],
+        );
         let answer_lines: Vec<String> = lines[1..]
             .iter()
             .map(|line| {
-                strip_qa_prefix(
-                    line,
-                    &["A:", "A：", "答:", "答：", "Answer:", "Answer："],
-                )
+                strip_qa_prefix(line, &["A:", "A：", "答:", "答：", "Answer:", "Answer："])
             })
             .collect();
         pairs.push((question, answer_lines.join("\n")));
@@ -550,12 +731,12 @@ pub fn extract_keywords(text: &str, max_keywords: usize) -> Vec<String> {
 pub fn compute_hashed_embedding(text: &str, dimensions: usize) -> Vec<f32> {
     let dimension = dimensions.max(16);
     let mut vector = vec![0.0f32; dimension];
-    let chars: Vec<char> = text.to_lowercase().chars().collect();
+    let characters: Vec<char> = text.to_lowercase().chars().collect();
     for window_size in [1usize, 2usize] {
-        if chars.len() < window_size {
+        if characters.len() < window_size {
             continue;
         }
-        for slice in chars.windows(window_size) {
+        for slice in characters.windows(window_size) {
             let mut hash: u64 = 1469598103934665603;
             for character in slice {
                 hash ^= *character as u64;
@@ -580,7 +761,10 @@ pub fn normalize_vector(vector: &[f32]) -> Vec<f32> {
     if norm == 0.0 {
         return vector.to_vec();
     }
-    vector.iter().map(|value| (f64::from(*value) / norm) as f32).collect()
+    vector
+        .iter()
+        .map(|value| (f64::from(*value) / norm) as f32)
+        .collect()
 }
 
 pub fn vector_to_bytes(vector: &[f32]) -> Vec<u8> {
@@ -697,10 +881,14 @@ fn value_to_f64(value: Option<&Value>) -> Option<f64> {
     }
     DateTime::parse_from_rfc3339(text)
         .ok()
-        .map(|dt| dt.timestamp() as f64)
+        .map(|date_time| date_time.timestamp() as f64)
 }
 
-pub fn evaluate_metadata_condition(actual: Option<&Value>, operator: &str, expected: Option<&Value>) -> bool {
+pub fn evaluate_metadata_condition(
+    actual: Option<&Value>,
+    operator: &str,
+    expected: Option<&Value>,
+) -> bool {
     let is_empty = match actual {
         None | Some(Value::Null) => true,
         Some(Value::String(text)) => text.is_empty(),
@@ -713,7 +901,10 @@ pub fn evaluate_metadata_condition(actual: Option<&Value>, operator: &str, expec
     if operator == "not empty" {
         return !is_empty;
     }
-    if matches!(operator, "=" | "≠" | ">" | "<" | "≥" | "≤" | "before" | "after") {
+    if matches!(
+        operator,
+        "=" | "≠" | ">" | "<" | "≥" | "≤" | "before" | "after"
+    ) {
         let Some(left) = value_to_f64(actual) else {
             return false;
         };
@@ -747,14 +938,18 @@ pub fn evaluate_metadata_condition(actual: Option<&Value>, operator: &str, expec
         "is not" => actual_text != expected_text,
         "contains" => {
             if let Some(Value::Array(items)) = actual {
-                items.iter().any(|item| item.as_str().unwrap_or("") == expected_text)
+                items
+                    .iter()
+                    .any(|item| item.as_str().unwrap_or("") == expected_text)
             } else {
                 actual_text.contains(&expected_text)
             }
         }
         "not contains" => {
             if let Some(Value::Array(items)) = actual {
-                !items.iter().any(|item| item.as_str().unwrap_or("") == expected_text)
+                !items
+                    .iter()
+                    .any(|item| item.as_str().unwrap_or("") == expected_text)
             } else {
                 !actual_text.contains(&expected_text)
             }
@@ -763,14 +958,18 @@ pub fn evaluate_metadata_condition(actual: Option<&Value>, operator: &str, expec
         "end with" => actual_text.ends_with(&expected_text),
         "in" => {
             if let Some(Value::Array(items)) = expected {
-                items.iter().any(|item| item.as_str().unwrap_or("") == actual_text)
+                items
+                    .iter()
+                    .any(|item| item.as_str().unwrap_or("") == actual_text)
             } else {
                 actual_text == expected_text
             }
         }
         "not in" => {
             if let Some(Value::Array(items)) = expected {
-                !items.iter().any(|item| item.as_str().unwrap_or("") == actual_text)
+                !items
+                    .iter()
+                    .any(|item| item.as_str().unwrap_or("") == actual_text)
             } else {
                 actual_text != expected_text
             }
@@ -780,11 +979,11 @@ pub fn evaluate_metadata_condition(actual: Option<&Value>, operator: &str, expec
 }
 
 #[derive(Debug, Clone)]
-struct RawHit {
-    index_node_id: String,
-    segment_id: Uuid,
-    content: String,
-    score: f64,
+pub struct RawHit {
+    pub index_node_id: String,
+    pub segment_id: Uuid,
+    pub content: String,
+    pub score: f64,
 }
 
 async fn filter_document_ids_by_metadata(
@@ -843,10 +1042,22 @@ async fn filter_document_ids_by_metadata(
                 .or_insert_with(|| json!(uploader));
             metadata
                 .entry("upload_date".to_string())
-                .or_insert_with(|| json!(created_at.map(|dt| dt.timestamp() as f64).unwrap_or(0.0)));
+                .or_insert_with(|| {
+                    json!(
+                        created_at
+                            .map(|date_time| date_time.timestamp() as f64)
+                            .unwrap_or(0.0)
+                    )
+                });
             metadata
                 .entry("last_update_date".to_string())
-                .or_insert_with(|| json!(updated_at.map(|dt| dt.timestamp() as f64).unwrap_or(0.0)));
+                .or_insert_with(|| {
+                    json!(
+                        updated_at
+                            .map(|date_time| date_time.timestamp() as f64)
+                            .unwrap_or(0.0)
+                    )
+                });
             metadata
                 .entry("source".to_string())
                 .or_insert_with(|| json!(source));
@@ -865,7 +1076,11 @@ async fn filter_document_ids_by_metadata(
                 .and_then(Value::as_str)
                 .unwrap_or("is");
             let expected = condition.get("value");
-            outcomes.push(evaluate_metadata_condition(metadata.get(name), operator, expected));
+            outcomes.push(evaluate_metadata_condition(
+                metadata.get(name),
+                operator,
+                expected,
+            ));
         }
         let passed = if outcomes.is_empty() {
             true
@@ -992,7 +1207,9 @@ async fn search_by_bm25_pg(
     let mut document_frequency: HashMap<String, usize> = HashMap::new();
     let mut segment_term_frequencies: HashMap<Uuid, HashMap<String, i32>> = HashMap::new();
     for row in index_rows {
-        let segment_id: Uuid = row.try_get("segment_id").map_err(|error| error.to_string())?;
+        let segment_id: Uuid = row
+            .try_get("segment_id")
+            .map_err(|error| error.to_string())?;
         let keyword: String = row.try_get("keyword").unwrap_or_default();
         let term_frequency: i32 = row.try_get("term_frequency").unwrap_or(1);
         let entry = segment_term_frequencies.entry(segment_id).or_default();
@@ -1042,26 +1259,26 @@ async fn search_by_bm25_pg(
     let average_length = (total_words as f64 / candidates.len() as f64).max(1.0);
     let k1 = 1.5f64;
     let b = 0.75f64;
-    let total_docs = total_segments as f64;
+    let total_documents = total_segments as f64;
 
     let mut raw_scores: Vec<(Uuid, f64)> = Vec::new();
-    let mut max_raw = 1.0f64;
+    let mut maximum_raw = 1.0f64;
     for (segment_id, term_map) in &segment_term_frequencies {
         let Some(candidate) = candidates.get(segment_id) else {
             continue;
         };
-        let doc_length = candidate.word_count.max(1) as f64;
+        let document_length = candidate.word_count.max(1) as f64;
         let mut score = 0.0f64;
         for (term, term_frequency) in term_map {
-            let df = *document_frequency.get(term).unwrap_or(&1) as f64;
-            let idf = (((total_docs - df + 0.5) / (df + 0.5)) + 1.0).ln();
+            let frequency = *document_frequency.get(term).unwrap_or(&1) as f64;
+            let idf = (((total_documents - frequency + 0.5) / (frequency + 0.5)) + 1.0).ln();
             let tf = *term_frequency as f64;
             let numerator = tf * (k1 + 1.0);
-            let denominator = tf + k1 * (1.0 - b + b * (doc_length / average_length));
+            let denominator = tf + k1 * (1.0 - b + b * (document_length / average_length));
             score += idf * (numerator / denominator);
         }
-        if score > max_raw {
-            max_raw = score;
+        if score > maximum_raw {
+            maximum_raw = score;
         }
         raw_scores.push((*segment_id, score));
     }
@@ -1069,7 +1286,7 @@ async fn search_by_bm25_pg(
     raw_scores.sort_by(|left, right| right.1.total_cmp(&left.1));
     let mut results = Vec::new();
     for (segment_id, raw_score) in raw_scores {
-        let normalized = (raw_score / (max_raw + 0.25) * 1.15).min(1.0);
+        let normalized = (raw_score / (maximum_raw + 0.25) * 1.15).min(1.0);
         if score_threshold.is_some_and(|threshold| normalized < threshold) {
             continue;
         }
@@ -1088,131 +1305,7 @@ async fn search_by_bm25_pg(
     Ok(results)
 }
 
-pub async fn embed_texts_remote(
-    http_client: &reqwest::Client,
-    base_url: &str,
-    api_key: &str,
-    model: &str,
-    inputs: &[String],
-    timeout_seconds: u64,
-) -> Result<Vec<Vec<f32>>, String> {
-    let trimmed_base = base_url.trim().trim_end_matches('/');
-    let endpoint = if trimmed_base.ends_with("/embeddings") {
-        trimmed_base.to_string()
-    } else {
-        format!("{trimmed_base}/embeddings")
-    };
-    let mut request = http_client
-        .post(&endpoint)
-        .timeout(Duration::from_secs(timeout_seconds.max(5)))
-        .json(&json!({
-            "model": model,
-            "input": inputs
-        }));
-    if !api_key.trim().is_empty() {
-        request = request.header("Authorization", format!("Bearer {}", api_key.trim()));
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("请求 Embedding 接口失败：{error}"))?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!(
-            "Embedding 接口返回异常（HTTP {status}）：{}",
-            body.chars().take(300).collect::<String>()
-        ));
-    }
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("解析 Embedding 响应失败：{error}"))?;
-    let mut data_items = body
-        .get("data")
-        .and_then(Value::as_array)
-        .cloned()
-        .ok_or_else(|| "Embedding 响应缺少 data 数组。".to_string())?;
-    data_items.sort_by_key(|item| item.get("index").and_then(Value::as_u64).unwrap_or(0));
-
-    let mut vectors = Vec::with_capacity(data_items.len());
-    for item in data_items {
-        let embedding: Vec<f32> = item
-            .get("embedding")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "Embedding 项缺少向量数据。".to_string())?
-            .iter()
-            .map(|number| number.as_f64().unwrap_or(0.0) as f32)
-            .collect();
-        vectors.push(normalize_vector(&embedding));
-    }
-    Ok(vectors)
-}
-
-async fn search_by_vector_pg(
-    pool: &PgPool,
-    dataset_id: Uuid,
-    query_vector: &[f32],
-    top_k: usize,
-    score_threshold: Option<f64>,
-    document_ids_filter: Option<&[Uuid]>,
-) -> Result<Vec<RawHit>, String> {
-    let normalized_query = normalize_vector(query_vector);
-    let dimension = normalized_query.len() as i32;
-    if dimension == 0 || document_ids_filter.is_some_and(|ids| ids.is_empty()) {
-        return Ok(Vec::new());
-    }
-    let rows = sqlx::query(
-        "SELECT v.index_node_id, v.document_id, v.segment_id, v.content, v.vector_bytes
-         FROM public.knowledge_vector_entry v
-         JOIN public.knowledge_document d ON d.id = v.document_id
-         WHERE v.dataset_id = $1 AND v.dimension = $2
-           AND d.enabled = true AND d.archived = false
-           AND ($3::uuid[] IS NULL OR v.document_id = ANY($3))",
-    )
-    .bind(dataset_id)
-    .bind(dimension)
-    .bind(document_ids_filter)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| format!("查询知识库向量记录失败：{error}"))?;
-
-    let mut scored: Vec<(f64, RawHit)> = Vec::new();
-    for row in rows {
-        let bytes: Vec<u8> = row.try_get("vector_bytes").unwrap_or_default();
-        let candidate_vec = bytes_to_vector(&bytes);
-        if candidate_vec.len() != normalized_query.len() {
-            continue;
-        }
-        let dot: f64 = candidate_vec
-            .iter()
-            .zip(normalized_query.iter())
-            .map(|(left, right)| f64::from(*left) * f64::from(*right))
-            .sum();
-        let score = dot.clamp(0.0, 1.0);
-        if score_threshold.is_some_and(|threshold| score < threshold) {
-            continue;
-        }
-        let rounded = (score * 1_000_000.0).round() / 1_000_000.0;
-        scored.push((
-            rounded,
-            RawHit {
-                index_node_id: row.try_get("index_node_id").unwrap_or_default(),
-                segment_id: row.try_get("segment_id").map_err(|error| error.to_string())?,
-                content: row.try_get("content").unwrap_or_default(),
-                score: rounded,
-            },
-        ));
-    }
-    scored.sort_by(|left, right| right.0.total_cmp(&left.0));
-    Ok(scored
-        .into_iter()
-        .take(top_k.max(1))
-        .map(|(_, hit)| hit)
-        .collect())
-}
-
-fn rerank_by_weights(
+pub fn rerank_by_weights(
     vector_hits: &[RawHit],
     keyword_hits: &[RawHit],
     vector_weight: f64,
@@ -1221,7 +1314,7 @@ fn rerank_by_weights(
     score_threshold: Option<f64>,
 ) -> Vec<RawHit> {
     let total = vector_weight + keyword_weight;
-    let (v_weight, k_weight) = if total <= 0.0 {
+    let (normalized_vector_weight, normalized_keyword_weight) = if total <= 0.0 {
         (0.7, 0.3)
     } else {
         (vector_weight / total, keyword_weight / total)
@@ -1247,8 +1340,9 @@ fn rerank_by_weights(
 
     let mut ranked: Vec<RawHit> = merged
         .into_values()
-        .filter_map(|(mut hit, v_score, k_score)| {
-            let combined = v_weight * v_score + k_weight * k_score;
+        .filter_map(|(mut hit, vector_score, keyword_score)| {
+            let combined =
+                normalized_vector_weight * vector_score + normalized_keyword_weight * keyword_score;
             if score_threshold.is_some_and(|threshold| combined < threshold) {
                 return None;
             }
@@ -1261,7 +1355,7 @@ fn rerank_by_weights(
     ranked
 }
 
-async fn rerank_by_remote_model(
+pub async fn rerank_by_remote_model(
     http_client: &reqwest::Client,
     base_url: &str,
     api_key: &str,
@@ -1304,9 +1398,15 @@ async fn rerank_by_remote_model(
     let response = request
         .send()
         .await
-        .map_err(|error| format!("请求 Rerank 接口失败：{error}"))?;
+        .map_err(|error| format!("请求 Rerank 模型接口失败：{error}"))?;
     if !response.status().is_success() {
-        return Err(format!("Rerank 接口返回状态码 {}", response.status()));
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!(
+            "Rerank 接口返回异常（HTTP {}）：{}",
+            status.as_u16(),
+            text.chars().take(300).collect::<String>()
+        ));
     }
     let body: Value = response
         .json()
@@ -1321,7 +1421,11 @@ async fn rerank_by_remote_model(
 
     let mut ranked = Vec::new();
     for item in raw_results {
-        let Some(index) = item.get("index").and_then(Value::as_u64).map(|v| v as usize) else {
+        let Some(index) = item
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+        else {
             continue;
         };
         let Some(base_hit) = deduped.get(index) else {
@@ -1355,20 +1459,12 @@ pub struct DatasetRetrievalContext {
     pub built_in_field_enabled: bool,
 }
 
-pub struct RuntimeProviderConfig {
-    pub embedding_providers: Vec<(String, String, String, Vec<String>, u64)>,
-    pub rerank_providers: Vec<(String, String, String, Vec<String>, u64)>,
-    pub default_embedding_provider: String,
-    pub default_embedding_model: String,
-    pub default_rerank_provider: String,
-    pub default_rerank_model: String,
-}
-
 pub async fn retrieve_dataset_from_pg(
     pool: &PgPool,
     http_client: &reqwest::Client,
+    host_url: &str,
     dataset: &DatasetRetrievalContext,
-    runtime_providers: &RuntimeProviderConfig,
+    runtime_config: &RuntimeGlobalConfig,
     query: &str,
     retrieval_model_override: Option<&Value>,
     metadata_conditions: Option<&Value>,
@@ -1383,13 +1479,14 @@ pub async fn retrieve_dataset_from_pg(
         return Err("检索查询词不能为空。".to_string());
     }
 
-    let mut effective_model = normalized_retrieval_model(&dataset.indexing_technique, &dataset.retrieval_model);
-    if let Some(override_object) = retrieval_model_override.and_then(Value::as_object) {
-        if let Some(target_map) = effective_model.as_object_mut() {
-            for (key, value) in override_object {
-                if !value.is_null() {
-                    target_map.insert(key.clone(), value.clone());
-                }
+    let mut effective_model =
+        normalized_retrieval_model(&dataset.indexing_technique, &dataset.retrieval_model);
+    if let Some(override_object) = retrieval_model_override.and_then(Value::as_object)
+        && let Some(target_map) = effective_model.as_object_mut()
+    {
+        for (key, value) in override_object {
+            if !value.is_null() {
+                target_map.insert(key.clone(), value.clone());
             }
         }
     }
@@ -1414,185 +1511,151 @@ pub async fn retrieve_dataset_from_pg(
         None
     };
 
-    let document_ids_filter = filter_document_ids_by_metadata(
-        pool,
-        dataset.id,
-        dataset.built_in_field_enabled,
-        metadata_conditions,
-    )
-    .await?;
-
-    let records = if document_ids_filter.as_ref().is_some_and(|ids| ids.is_empty()) {
-        Vec::new()
+    let records = if dataset.provider == "external" {
+        retrieve_external_dataset(
+            pool,
+            http_client,
+            host_url,
+            dataset.id,
+            &dataset.name,
+            cleaned_query,
+            top_k,
+            score_threshold,
+            metadata_conditions,
+            &runtime_config.web_crawler.allowed_hosts,
+        )
+        .await?
     } else {
-        let mut search_method = effective_model
-            .get("search_method")
-            .and_then(Value::as_str)
-            .unwrap_or("hybrid_search")
-            .to_string();
-        if dataset.indexing_technique == "economy" {
-            search_method = "keyword_search".to_string();
-        }
-        let candidate_k = if search_method == "hybrid_search" {
-            (top_k * 3).max(12)
+        let document_ids_filter = filter_document_ids_by_metadata(
+            pool,
+            dataset.id,
+            dataset.built_in_field_enabled,
+            metadata_conditions,
+        )
+        .await?;
+
+        if document_ids_filter.as_ref().is_some_and(|ids| ids.is_empty()) {
+            Vec::new()
         } else {
-            top_k
-        };
-
-        let mut vector_hits = Vec::new();
-        if matches!(search_method.as_str(), "semantic_search" | "hybrid_search") {
-            let provider_id = if !dataset.embedding_provider.trim().is_empty() {
-                dataset.embedding_provider.trim()
-            } else {
-                runtime_providers.default_embedding_provider.trim()
-            };
-            if let Some((_, base_url, api_key, models, timeout_seconds)) = runtime_providers
-                .embedding_providers
-                .iter()
-                .find(|(id, _, _, _, _)| id == provider_id)
-            {
-                let model_name = if !dataset.embedding_model.trim().is_empty() {
-                    dataset.embedding_model.trim().to_string()
-                } else if !runtime_providers.default_embedding_model.trim().is_empty() {
-                    runtime_providers.default_embedding_model.trim().to_string()
-                } else {
-                    models.first().cloned().unwrap_or_default()
-                };
-                if !model_name.is_empty() {
-                    if let Ok(vectors) = embed_texts_remote(
-                        http_client,
-                        base_url,
-                        api_key,
-                        &model_name,
-                        &[cleaned_query.to_string()],
-                        *timeout_seconds,
-                    )
-                    .await
-                    {
-                        if let Some(query_vector) = vectors.first() {
-                            vector_hits = search_by_vector_pg(
-                                pool,
-                                dataset.id,
-                                query_vector,
-                                candidate_k,
-                                if search_method == "hybrid_search" {
-                                    None
-                                } else {
-                                    score_threshold
-                                },
-                                document_ids_filter.as_deref(),
-                            )
-                            .await
-                            .unwrap_or_default();
-                        }
-                    }
-                }
+            let mut search_method = effective_model
+                .get("search_method")
+                .and_then(Value::as_str)
+                .unwrap_or("hybrid_search")
+                .to_string();
+            if dataset.indexing_technique == "economy" {
+                search_method = "keyword_search".to_string();
             }
-        }
 
-        let need_keyword = matches!(
-            search_method.as_str(),
-            "full_text_search" | "keyword_search" | "hybrid_search"
-        ) || (search_method == "semantic_search" && vector_hits.is_empty());
+            let reranking_enable = effective_model
+                .get("reranking_enable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let reranking_mode = effective_model
+                .get("reranking_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("weighted_score");
+            let rerank_provider_id = effective_model
+                .pointer("/reranking_model/reranking_provider_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let rerank_model_name = effective_model
+                .pointer("/reranking_model/reranking_model_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let will_use_remote_rerank = reranking_enable
+                && !rerank_provider_id.is_empty()
+                && (search_method != "hybrid_search" || reranking_mode == "reranking_model");
 
-        let keyword_hits = if need_keyword {
-            search_by_bm25_pg(
-                pool,
-                dataset.id,
-                cleaned_query,
-                candidate_k,
-                if search_method == "hybrid_search" {
+            let candidate_k = if search_method == "hybrid_search" || will_use_remote_rerank {
+                (top_k * 3).max(12)
+            } else {
+                top_k
+            };
+            let pre_search_threshold =
+                if search_method == "hybrid_search" || will_use_remote_rerank {
                     None
                 } else {
                     score_threshold
-                },
-                document_ids_filter.as_deref(),
-            )
-            .await?
-        } else {
-            Vec::new()
-        };
-
-        let reranking_enable = effective_model
-            .get("reranking_enable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let reranking_mode = effective_model
-            .get("reranking_mode")
-            .and_then(Value::as_str)
-            .unwrap_or("weighted_score");
-        let rerank_provider_id = effective_model
-            .pointer("/reranking_model/reranking_provider_name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let rerank_model_name = effective_model
-            .pointer("/reranking_model/reranking_model_name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-
-        let combined_candidates: Vec<RawHit> = if search_method == "hybrid_search" {
-            let mut both = vector_hits.clone();
-            both.extend(keyword_hits.clone());
-            both
-        } else if search_method == "semantic_search" && !vector_hits.is_empty() {
-            vector_hits.clone()
-        } else {
-            keyword_hits.clone()
-        };
-
-        let mut merged_hits = None;
-        if reranking_enable
-            && reranking_mode == "reranking_model"
-            && !combined_candidates.is_empty()
-        {
-            let target_rerank_id = if !rerank_provider_id.is_empty() {
-                rerank_provider_id
-            } else {
-                runtime_providers.default_rerank_provider.trim()
-            };
-            if let Some((_, base_url, api_key, models, timeout_seconds)) = runtime_providers
-                .rerank_providers
-                .iter()
-                .find(|(id, _, _, _, _)| id == target_rerank_id)
-            {
-                let model = if !rerank_model_name.is_empty() {
-                    rerank_model_name.to_string()
-                } else if !runtime_providers.default_rerank_model.trim().is_empty() {
-                    runtime_providers.default_rerank_model.trim().to_string()
-                } else {
-                    models.first().cloned().unwrap_or_default()
                 };
-                if !model.is_empty() {
-                    if let Ok(reranked) = rerank_by_remote_model(
+
+            let mut vector_hits = Vec::new();
+            if matches!(search_method.as_str(), "semantic_search" | "hybrid_search") {
+                let (provider_config, chosen_model) = runtime_config
+                    .resolve_embedding_provider(
+                        &dataset.embedding_provider,
+                        &dataset.embedding_model,
+                    )?;
+                let vectors = embed_texts_with_cache(
+                    pool,
+                    http_client,
+                    &provider_config,
+                    &chosen_model,
+                    &[cleaned_query.to_string()],
+                )
+                .await?;
+                let query_vector = vectors
+                    .first()
+                    .ok_or_else(|| "未能生成查询语句向量。".to_string())?;
+                let vector_store = VectorStore::from_config(&runtime_config.vector_store)?;
+                let raw_vector_hits = vector_store
+                    .search_by_vector(
+                        pool,
                         http_client,
-                        base_url,
-                        api_key,
-                        &model,
+                        dataset.id,
+                        query_vector,
+                        candidate_k,
+                        pre_search_threshold,
+                        document_ids_filter.as_deref(),
+                    )
+                    .await?;
+                vector_hits = raw_vector_hits
+                    .into_iter()
+                    .map(|hit| RawHit {
+                        index_node_id: hit.index_node_id,
+                        segment_id: hit.segment_id,
+                        content: hit.content,
+                        score: hit.score,
+                    })
+                    .collect();
+            }
+
+            let keyword_hits = if matches!(
+                search_method.as_str(),
+                "full_text_search" | "keyword_search" | "hybrid_search"
+            ) {
+                search_by_bm25_pg(
+                    pool,
+                    dataset.id,
+                    cleaned_query,
+                    candidate_k,
+                    pre_search_threshold,
+                    document_ids_filter.as_deref(),
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
+
+            let final_raw_hits = if search_method == "hybrid_search" {
+                if will_use_remote_rerank {
+                    let mut combined = vector_hits;
+                    combined.extend(keyword_hits);
+                    let (rerank_provider, chosen_rerank_model) = runtime_config
+                        .resolve_rerank_provider(rerank_provider_id, rerank_model_name)?;
+                    rerank_by_remote_model(
+                        http_client,
+                        &rerank_provider.base_url,
+                        &rerank_provider.api_key,
+                        &chosen_rerank_model,
                         cleaned_query,
-                        &combined_candidates,
+                        &combined,
                         top_k * 2,
                         score_threshold,
-                        *timeout_seconds,
+                        rerank_provider.timeout_seconds,
                     )
-                    .await
-                    {
-                        merged_hits = Some(reranked);
-                    }
-                }
-            }
-        }
-
-        let final_raw_hits = match merged_hits {
-            Some(hits) => hits,
-            None if search_method == "hybrid_search" => {
-                if vector_hits.is_empty() {
-                    keyword_hits
-                        .into_iter()
-                        .filter(|hit| score_threshold.is_none_or(|threshold| hit.score >= threshold))
-                        .take(top_k * 2)
-                        .collect()
+                    .await?
                 } else {
                     let vector_weight = effective_model
                         .pointer("/weights/vector_weight")
@@ -1611,18 +1674,35 @@ pub async fn retrieve_dataset_from_pg(
                         score_threshold,
                     )
                 }
-            }
-            None => combined_candidates,
-        };
+            } else {
+                let single_hits = if search_method == "semantic_search" {
+                    vector_hits
+                } else {
+                    keyword_hits
+                };
+                if will_use_remote_rerank && !single_hits.is_empty() {
+                    let (rerank_provider, chosen_rerank_model) = runtime_config
+                        .resolve_rerank_provider(rerank_provider_id, rerank_model_name)?;
+                    rerank_by_remote_model(
+                        http_client,
+                        &rerank_provider.base_url,
+                        &rerank_provider.api_key,
+                        &chosen_rerank_model,
+                        cleaned_query,
+                        &single_hits,
+                        top_k * 2,
+                        score_threshold,
+                        rerank_provider.timeout_seconds,
+                    )
+                    .await?
+                } else {
+                    single_hits
+                }
+            };
 
-        hydrate_and_aggregate_hits(
-            pool,
-            dataset,
-            &final_raw_hits,
-            top_k,
-            increment_hit_count,
-        )
-        .await?
+            hydrate_and_aggregate_hits(pool, dataset, &final_raw_hits, top_k, increment_hit_count)
+                .await?
+        }
     };
 
     if record_query_log {
@@ -1698,7 +1778,9 @@ async fn hydrate_and_aggregate_hits(
                 node_id,
                 ChildRow {
                     id: row.try_get("id").map_err(|error| error.to_string())?,
-                    segment_id: row.try_get("segment_id").map_err(|error| error.to_string())?,
+                    segment_id: row
+                        .try_get("segment_id")
+                        .map_err(|error| error.to_string())?,
                     position: row.try_get("position").unwrap_or(1),
                     content: row.try_get("content").unwrap_or_default(),
                 },
@@ -1749,7 +1831,9 @@ async fn hydrate_and_aggregate_hits(
             id,
             SegmentDetail {
                 id,
-                document_id: row.try_get("document_id").map_err(|error| error.to_string())?,
+                document_id: row
+                    .try_get("document_id")
+                    .map_err(|error| error.to_string())?,
                 document_name: row.try_get("document_name").unwrap_or_default(),
                 position: row.try_get("position").unwrap_or(1),
                 content: row.try_get("content").unwrap_or_default(),
@@ -1853,7 +1937,8 @@ pub fn format_records_for_prompt(records: &[Value]) -> String {
         return String::new();
     }
     let mut lines = vec![
-        "以下是来自 TaskNexus 知识库的参考片段（回答时请优先基于这些事实并注明来源编号）：".to_string(),
+        "以下是来自 TaskNexus 知识库的参考片段（回答时请优先基于这些事实并注明来源编号）："
+            .to_string(),
     ];
     for (index, record) in records.iter().enumerate() {
         let dataset_name = record

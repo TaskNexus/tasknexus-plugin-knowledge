@@ -19,7 +19,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host_url = std::env::var("TASKNEXUS_HOST_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8000".to_string());
     let internal_token = std::env::var("PLUGIN_INTERNAL_TOKEN").unwrap_or_default();
-    let data_directory = std::env::var("PLUGIN_DATA_DIR").ok().map(PathBuf::from);
+    let data_directory = std::env::var("PLUGIN_DATA_DIR")
+        .or_else(|_| std::env::var("PLUGIN_STORAGE_DIR"))
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from);
     let pool = PgPoolOptions::new()
         .max_connections(16)
         .connect(&database_url)

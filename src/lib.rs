@@ -1,4 +1,15 @@
+pub mod auth;
+pub mod cleanup;
+pub mod config;
+pub mod extractors;
+pub mod indexing;
+pub mod mcp;
 pub mod rag;
+pub mod security;
+pub mod vector_store;
+
+#[cfg(test)]
+mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -21,24 +32,45 @@ use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::{NormalizePath, NormalizePathLayer};
 use uuid::Uuid;
 
-pub use crate::rag::{
-    TextChunk, compute_hashed_embedding, cosine_similarity, split_text_chunks,
+pub use crate::auth::{
+    AuthenticatedCaller, PLUGIN_ID, PluginAccessPolicy, PluginActionRule, PluginError,
+    decode_header_value, evaluate_action_permission, evaluate_plugin_access, parse_access_policy,
+    verify_internal_token,
 };
-use crate::rag::{
-    DatasetRetrievalContext, PreparedSegment, RuntimeProviderConfig, built_in_metadata_fields,
-    compute_text_hash, embed_texts_remote, estimate_token_count, extract_keywords,
-    format_records_for_prompt, normalize_process_rule, normalized_retrieval_model,
-    retrieve_dataset_from_pg, split_into_prepared_segments, tokenize_text, vector_to_bytes,
-};
+pub use crate::rag::{TextChunk, compute_hashed_embedding, cosine_similarity, split_text_chunks};
 
-const PLUGIN_ID: &str = "knowledge";
-const PLUGIN_VERSION: &str = "0.4.2";
-const SECRET_MASK: &str = "***";
-const SUPPORTED_EXTENSIONS: &[&str] = &[
-    ".txt", ".md", ".markdown", ".json", ".yaml", ".yml", ".csv", ".tsv", ".xml", ".html", ".htm",
-    ".log", ".ini", ".cfg", ".toml", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java",
-    ".cs", ".cpp", ".c", ".h", ".sql", ".sh",
-];
+use crate::auth::{
+    authenticate_http_caller, can_manage_dataset, list_user_project_ids, load_dataset_access_meta,
+    require_dataset_manage, require_dataset_view, require_platform_permission,
+    require_project_action,
+};
+use crate::cleanup::{internal_cleanup_preview, internal_cleanup_providers, internal_cleanup_run};
+use crate::config::{
+    SECRET_MASK, VectorStoreRuntimeConfig, encrypt_secret_text, internal_config_global_after_save,
+    internal_config_global_serialize, internal_config_global_validate_and_split,
+    load_global_config_with_secrets, load_runtime_global_config,
+};
+use crate::extractors::{
+    SUPPORTED_FILE_EXTENSIONS, call_host_plugin_service, clean_text, extract_from_file,
+};
+use crate::indexing::{
+    CallerForwardHeaders, index_document, index_single_segment, refresh_document_stats,
+    remove_dataset_from_index, remove_document_from_index, remove_segment_from_index,
+    spawn_index_document, spawn_reindex_dataset,
+};
+use crate::mcp::{internal_call_mcp, internal_service_call, stream_scoped_mcp};
+use crate::rag::{
+    DatasetRetrievalContext, built_in_metadata_fields, compute_text_hash, estimate_token_count,
+    normalize_process_rule, normalized_retrieval_model, retrieve_dataset_from_pg,
+    split_into_prepared_segments, split_texts_into_prepared_segments,
+};
+use crate::security::{
+    delete_stored_file, resolve_stored_file, resolve_uploads_root, save_uploaded_file_bytes,
+    validate_outbound_url,
+};
+use crate::vector_store::{VectorStore, embed_texts_remote};
+
+const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct KnowledgePluginState {
     pub pool: PgPool,
@@ -62,94 +94,6 @@ impl KnowledgePluginState {
             internal_token,
             data_directory,
         }
-    }
-}
-
-pub struct PluginError {
-    status: StatusCode,
-    message: String,
-}
-
-impl PluginError {
-    fn bad_request(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            message: message.into(),
-        }
-    }
-
-    fn unauthorized(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNAUTHORIZED,
-            message: message.into(),
-        }
-    }
-
-    fn forbidden(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            message: message.into(),
-        }
-    }
-
-    fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            message: message.into(),
-        }
-    }
-
-    fn bad_gateway(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_GATEWAY,
-            message: message.into(),
-        }
-    }
-
-    fn internal(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: message.into(),
-        }
-    }
-}
-
-impl IntoResponse for PluginError {
-    fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(json!({
-                "error": self.message,
-                "detail": self.message
-            })),
-        )
-            .into_response()
-    }
-}
-
-#[derive(Debug, Clone)]
-struct CallerUser {
-    id: i64,
-    platform_role: String,
-    is_superuser: bool,
-}
-
-impl CallerUser {
-    fn is_owner(&self) -> bool {
-        self.is_superuser || self.platform_role.eq_ignore_ascii_case("OWNER")
-    }
-
-    fn can_manage_plugins(&self) -> bool {
-        self.is_owner() || self.platform_role.eq_ignore_ascii_case("MAINTAINER")
-    }
-}
-
-fn role_rank(role: &str) -> u8 {
-    match role.trim().to_uppercase().as_str() {
-        "OWNER" | "SUPER_ADMIN" => 4,
-        "MAINTAINER" | "ADMIN" => 3,
-        "DEVELOPER" | "MEMBER" => 2,
-        _ => 1,
     }
 }
 
@@ -195,430 +139,88 @@ pub fn compute_document_display_status(
     }
 }
 
-fn verify_internal(headers: &HeaderMap, expected: &str) -> Result<(), PluginError> {
-    if expected.trim().is_empty() {
-        return Ok(());
-    }
-    let provided = headers
-        .get("x-tasknexus-plugin-token")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .trim();
-    if provided != expected.trim() {
-        return Err(PluginError::unauthorized("无效的插件内部鉴权令牌。"));
-    }
-    Ok(())
-}
-
-async fn resolve_caller(pool: &PgPool, headers: &HeaderMap) -> Result<CallerUser, PluginError> {
-    let user_id = headers
-        .get("x-tasknexus-user-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.trim().parse::<i64>().ok())
-        .ok_or_else(|| PluginError::unauthorized("未认证或凭证无效。"))?;
-
-    load_user_by_id(pool, user_id).await
-}
-
-async fn load_user_by_id(pool: &PgPool, user_id: i64) -> Result<CallerUser, PluginError> {
-    let row = sqlx::query(
-        "SELECT id::bigint AS id,
-                COALESCE(platform_role, 'REPORTER') AS platform_role,
-                is_superuser, is_active
-         FROM public.users_user
-         WHERE id = $1
-         LIMIT 1",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| PluginError::internal(format!("查询用户信息失败：{error}")))?
-    .ok_or_else(|| PluginError::unauthorized("用户不存在或已失效。"))?;
-
-    let is_active: bool = row.try_get("is_active").unwrap_or(false);
-    if !is_active {
-        return Err(PluginError::unauthorized("用户已被禁用。"));
-    }
-
-    Ok(CallerUser {
-        id: row.try_get("id").unwrap_or(user_id),
-        platform_role: row
-            .try_get("platform_role")
-            .unwrap_or_else(|_| "REPORTER".to_string()),
-        is_superuser: row.try_get("is_superuser").unwrap_or(false),
-    })
-}
-
-async fn resolve_optional_or_default_user(
-    pool: &PgPool,
-    headers: &HeaderMap,
-) -> Result<CallerUser, PluginError> {
-    if headers.contains_key("x-tasknexus-user-id") {
-        return resolve_caller(pool, headers).await;
-    }
-    let row = sqlx::query(
-        "SELECT id::bigint AS id,
-                COALESCE(platform_role, 'OWNER') AS platform_role,
-                is_superuser
-         FROM public.users_user
-         WHERE is_active = true
-         ORDER BY is_superuser DESC, id ASC
-         LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| PluginError::internal(format!("查询默认用户失败：{error}")))?
-    .ok_or_else(|| PluginError::unauthorized("系统中不存在可用用户。"))?;
-
-    Ok(CallerUser {
-        id: row.try_get("id").unwrap_or_default(),
-        platform_role: row
-            .try_get("platform_role")
-            .unwrap_or_else(|_| "OWNER".to_string()),
-        is_superuser: row.try_get("is_superuser").unwrap_or(false),
-    })
-}
-
-async fn load_user_project_roles(
-    pool: &PgPool,
-    caller: &CallerUser,
-) -> Result<HashMap<i32, u8>, PluginError> {
-    if caller.is_owner() {
-        let rows = sqlx::query("SELECT id::int4 AS id FROM public.projects_project")
-            .fetch_all(pool)
-            .await
-            .map_err(|error| PluginError::internal(format!("查询项目列表失败：{error}")))?;
-        let mut roles = HashMap::new();
-        for row in rows {
-            let id: i32 = row.try_get("id").unwrap_or_default();
-            roles.insert(id, 4);
-        }
-        return Ok(roles);
-    }
-    let rows = sqlx::query(
-        "SELECT project_id::int4 AS project_id, role
-         FROM public.projects_projectmember
-         WHERE user_id = $1",
-    )
-    .bind(caller.id)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| PluginError::internal(format!("查询项目成员权限失败：{error}")))?;
-    let mut roles = HashMap::new();
-    for row in rows {
-        let project_id: i32 = row.try_get("project_id").unwrap_or_default();
-        let role: String = row.try_get("role").unwrap_or_default();
-        roles.insert(project_id, role_rank(&role));
-    }
-    Ok(roles)
-}
-
-async fn require_project_rank(
-    pool: &PgPool,
-    caller: &CallerUser,
-    project_id: i32,
-    minimum_rank: u8,
-) -> Result<(), PluginError> {
-    let exists: Option<i64> = sqlx::query_scalar(
-        "SELECT id::bigint FROM public.projects_project WHERE id = $1 LIMIT 1",
-    )
-    .bind(project_id as i64)
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| PluginError::internal(format!("查询项目失败：{error}")))?;
-    if exists.is_none() {
-        return Err(PluginError::not_found("所属项目不存在。"));
-    }
-    if caller.is_owner() {
-        return Ok(());
-    }
-    let role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM public.projects_projectmember WHERE project_id = $1 AND user_id = $2 LIMIT 1",
-    )
-    .bind(project_id as i64)
-    .bind(caller.id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| PluginError::internal(format!("校验项目权限失败：{error}")))?;
-    let rank = role.as_deref().map(role_rank).unwrap_or(0);
-    if rank < minimum_rank {
-        return Err(PluginError::forbidden("当前用户缺少对应项目权限。"));
-    }
-    Ok(())
-}
-
-async fn load_global_config_with_secrets(
-    state: &KnowledgePluginState,
-) -> Result<(Value, Value), PluginError> {
-    let trimmed_host = state.host_url.trim().trim_end_matches('/');
-    if !trimmed_host.is_empty() {
-        let url = format!("{trimmed_host}/_internal/host/plugins/{PLUGIN_ID}/config");
-        if let Ok(response) = state
-            .http_client
-            .get(&url)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-        {
-            if response.status().is_success() {
-                if let Ok(body) = response.json::<Value>().await {
-                    let config = body.get("config").cloned().unwrap_or_else(|| json!({}));
-                    let secrets = body.get("secrets").cloned().unwrap_or_else(|| json!({}));
-                    return Ok((config, secrets));
-                }
-            }
-        }
-    }
-
-    let row = sqlx::query(
-        "SELECT config, secrets FROM public.plugin_system_pluginglobalconfig WHERE plugin_id = $1 LIMIT 1",
-    )
-    .bind(PLUGIN_ID)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|error| PluginError::internal(format!("查询知识库全局配置失败：{error}")))?;
-    match row {
-        Some(record) => Ok((
-            record.try_get::<Value, _>("config").unwrap_or_else(|_| json!({})),
-            record.try_get::<Value, _>("secrets").unwrap_or_else(|_| json!({})),
-        )),
-        None => Ok((json!({}), json!({}))),
-    }
-}
-
-fn build_runtime_provider_config(config: &Value, secrets: &Value) -> RuntimeProviderConfig {
-    let parse_providers = |array_key: &str, secret_prefix: &str| {
-        config
-            .get(array_key)
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| item.get("enabled").and_then(Value::as_bool).unwrap_or(true))
-                    .filter_map(|item| {
-                        let id = item.get("id")?.as_str()?.trim().to_string();
-                        let base_url = item.get("base_url")?.as_str()?.trim().to_string();
-                        if id.is_empty() || base_url.is_empty() {
-                            return None;
-                        }
-                        let models: Vec<String> = item
-                            .get("models")
-                            .and_then(Value::as_array)
-                            .map(|values| {
-                                values
-                                    .iter()
-                                    .filter_map(|v| v.as_str().map(str::to_string))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let timeout_seconds = item
-                            .get("timeout_seconds")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(30);
-                        let secret_key = format!("{secret_prefix}:{id}");
-                        let api_key = secrets
-                            .get(&secret_key)
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        Some((id, base_url, api_key, models, timeout_seconds))
-                    })
-                    .collect::<Vec<_>>()
+pub fn normalize_gitlab_tree_response(branches_raw: &Value, tree_raw: &Value) -> Value {
+    let branches: Vec<String> = if let Some(items) = branches_raw
+        .get("branches")
+        .and_then(Value::as_array)
+        .or_else(|| branches_raw.as_array())
+    {
+        items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("name").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
             })
-            .unwrap_or_default()
+            .collect()
+    } else if let Some(items) = branches_raw.get("items").and_then(Value::as_array) {
+        items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("name").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            })
+            .collect()
+    } else {
+        Vec::new()
     };
 
-    RuntimeProviderConfig {
-        embedding_providers: parse_providers("embedding_providers", "embedding"),
-        rerank_providers: parse_providers("rerank_providers", "rerank"),
-        default_embedding_provider: config
-            .get("default_embedding_provider")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        default_embedding_model: config
-            .get("default_embedding_model")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        default_rerank_provider: config
-            .get("default_rerank_provider")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        default_rerank_model: config
-            .get("default_rerank_model")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-    }
-}
+    let raw_entries = tree_raw
+        .get("entries")
+        .and_then(Value::as_array)
+        .or_else(|| tree_raw.get("items").and_then(Value::as_array))
+        .or_else(|| tree_raw.as_array());
 
-async fn encrypt_secret_text(
-    http_client: &reqwest::Client,
-    host_url: &str,
-    plaintext: &str,
-) -> Result<String, PluginError> {
-    if plaintext.is_empty() {
-        return Ok(String::new());
-    }
-    let trimmed_host = host_url.trim().trim_end_matches('/');
-    if trimmed_host.is_empty() {
-        return Err(PluginError::internal("未配置宿主加密服务地址。"));
-    }
-    let url = format!("{trimmed_host}/_internal/host/crypto/encrypt");
-    let response = http_client
-        .post(&url)
-        .timeout(Duration::from_secs(5))
-        .json(&json!({ "plaintext": plaintext }))
-        .send()
-        .await
-        .map_err(|error| PluginError::internal(format!("调用宿主加密服务失败：{error}")))?;
-    if !response.status().is_success() {
-        return Err(PluginError::internal(format!(
-            "宿主加密服务返回状态码：{}",
-            response.status()
-        )));
-    }
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|error| PluginError::internal(format!("解析宿主加密结果失败：{error}")))?;
-    body.get("ciphertext")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| PluginError::internal("宿主加密结果缺少 ciphertext。"))
-}
+    let entries: Vec<Value> = raw_entries
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let object = item.as_object()?;
+                    let path = object
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if path.is_empty() {
+                        return None;
+                    }
+                    let name = object
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
+                    let entry_type = object
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("blob");
+                    Some(json!({
+                        "path": path,
+                        "name": name,
+                        "type": entry_type
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
-struct DatasetAccessMeta {
-    id: Uuid,
-    project_id: i32,
-    permission: String,
-    is_shared: bool,
-    created_by_id: i64,
-}
-
-async fn load_dataset_access_meta(
-    pool: &PgPool,
-    dataset_id: Uuid,
-) -> Result<DatasetAccessMeta, PluginError> {
-    let row = sqlx::query(
-        "SELECT id, project_id, permission, is_shared, created_by_id::bigint AS created_by_id
-         FROM public.knowledge_dataset
-         WHERE id = $1
-         LIMIT 1",
-    )
-    .bind(dataset_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| PluginError::internal(format!("查询知识库失败：{error}")))?
-    .ok_or_else(|| PluginError::not_found("知识库不存在。"))?;
-
-    Ok(DatasetAccessMeta {
-        id: row.try_get("id").unwrap_or(dataset_id),
-        project_id: row.try_get("project_id").unwrap_or_default(),
-        permission: row.try_get("permission").unwrap_or_default(),
-        is_shared: row.try_get("is_shared").unwrap_or(false),
-        created_by_id: row.try_get("created_by_id").unwrap_or_default(),
+    json!({
+        "branches": branches,
+        "entries": entries
     })
-}
-
-async fn can_view_dataset(
-    pool: &PgPool,
-    caller: &CallerUser,
-    meta: &DatasetAccessMeta,
-    project_roles: &HashMap<i32, u8>,
-) -> Result<bool, PluginError> {
-    if caller.is_owner() || meta.created_by_id == caller.id {
-        return Ok(true);
-    }
-    let has_any_project = !project_roles.is_empty();
-    let in_project = project_roles.contains_key(&meta.project_id);
-    if meta.permission == "only_me" {
-        return Ok(false);
-    }
-    if meta.permission == "partial_members" {
-        let explicit: bool = sqlx::query_scalar(
-            "SELECT EXISTS(
-                 SELECT 1 FROM public.knowledge_dataset_permission
-                 WHERE dataset_id = $1 AND user_id = $2
-             )",
-        )
-        .bind(meta.id)
-        .bind(caller.id)
-        .fetch_one(pool)
-        .await
-        .map_err(|error| PluginError::internal(format!("校验知识库成员权限失败：{error}")))?;
-        if explicit {
-            return Ok(true);
-        }
-        return Ok(meta.is_shared && has_any_project);
-    }
-    Ok(in_project || (meta.is_shared && has_any_project))
-}
-
-async fn can_manage_dataset(
-    pool: &PgPool,
-    caller: &CallerUser,
-    meta: &DatasetAccessMeta,
-    project_roles: &HashMap<i32, u8>,
-) -> Result<bool, PluginError> {
-    if caller.is_owner() || meta.created_by_id == caller.id {
-        return Ok(true);
-    }
-    let rank = project_roles.get(&meta.project_id).copied().unwrap_or(0);
-    if rank < 2 {
-        return Ok(false);
-    }
-    if meta.permission == "only_me" {
-        return Ok(false);
-    }
-    if meta.permission == "partial_members" {
-        let explicit: bool = sqlx::query_scalar(
-            "SELECT EXISTS(
-                 SELECT 1 FROM public.knowledge_dataset_permission
-                 WHERE dataset_id = $1 AND user_id = $2
-             )",
-        )
-        .bind(meta.id)
-        .bind(caller.id)
-        .fetch_one(pool)
-        .await
-        .map_err(|error| PluginError::internal(format!("校验知识库管理权限失败：{error}")))?;
-        return Ok(explicit);
-    }
-    Ok(true)
-}
-
-async fn require_dataset_view(
-    pool: &PgPool,
-    caller: &CallerUser,
-    dataset_id: Uuid,
-) -> Result<DatasetAccessMeta, PluginError> {
-    let meta = load_dataset_access_meta(pool, dataset_id).await?;
-    let roles = load_user_project_roles(pool, caller).await?;
-    if !can_view_dataset(pool, caller, &meta, &roles).await? {
-        return Err(PluginError::forbidden("没有访问该知识库的权限。"));
-    }
-    Ok(meta)
-}
-
-async fn require_dataset_manage(
-    pool: &PgPool,
-    caller: &CallerUser,
-    dataset_id: Uuid,
-) -> Result<DatasetAccessMeta, PluginError> {
-    let meta = load_dataset_access_meta(pool, dataset_id).await?;
-    let roles = load_user_project_roles(pool, caller).await?;
-    if !can_manage_dataset(pool, caller, &meta, &roles).await? {
-        return Err(PluginError::forbidden("没有管理该知识库的权限。"));
-    }
-    Ok(meta)
 }
 
 async fn serialize_dataset_by_id(
     pool: &PgPool,
-    caller: &CallerUser,
+    caller: &AuthenticatedCaller,
     dataset_id: Uuid,
 ) -> Result<Value, PluginError> {
     let row = sqlx::query(
@@ -652,15 +254,9 @@ async fn serialize_dataset_by_id(
     .map_err(|error| PluginError::internal(format!("查询知识库详情失败：{error}")))?
     .ok_or_else(|| PluginError::not_found("知识库不存在。"))?;
 
-    let roles = load_user_project_roles(pool, caller).await?;
-    let meta = DatasetAccessMeta {
-        id: row.try_get("id").unwrap_or(dataset_id),
-        project_id: row.try_get("project_id").unwrap_or_default(),
-        permission: row.try_get("permission").unwrap_or_default(),
-        is_shared: row.try_get("is_shared").unwrap_or(false),
-        created_by_id: row.try_get("created_by_id").unwrap_or_default(),
-    };
-    let can_manage = can_manage_dataset(pool, caller, &meta, &roles).await?;
+    let manageable_projects = list_user_project_ids(pool, caller, "knowledge.manage").await?;
+    let meta = load_dataset_access_meta(pool, dataset_id).await?;
+    let can_manage = can_manage_dataset(pool, caller, &meta, &manageable_projects).await?;
     Ok(serialize_dataset_row(&row, can_manage))
 }
 
@@ -876,10 +472,63 @@ fn serialize_segment_row(row: &sqlx::postgres::PgRow, child_chunks: Vec<Value>) 
     })
 }
 
+async fn serialize_segment_by_id(
+    pool: &PgPool,
+    dataset_id: Uuid,
+    document_id: Uuid,
+    segment_id: Uuid,
+) -> Result<Value, PluginError> {
+    let row = sqlx::query(
+        "SELECT id, dataset_id, document_id, position, content, answer, word_count, tokens,
+                keywords, enabled, status, hit_count, error, created_at, updated_at
+         FROM public.knowledge_segment
+         WHERE id = $1 AND dataset_id = $2 AND document_id = $3
+         LIMIT 1",
+    )
+    .bind(segment_id)
+    .bind(dataset_id)
+    .bind(document_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| PluginError::internal(format!("查询分段详情失败：{error}")))?
+    .ok_or_else(|| PluginError::not_found("分段不存在。"))?;
+
+    let child_rows = sqlx::query(
+        "SELECT id, segment_id, position, content, word_count, chunk_type, created_at, updated_at
+         FROM public.knowledge_child_chunk
+         WHERE segment_id = $1
+         ORDER BY position ASC, created_at ASC",
+    )
+    .bind(segment_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| PluginError::internal(format!("查询子分段失败：{error}")))?;
+    let children: Vec<Value> = child_rows.iter().map(serialize_child_chunk_row).collect();
+    Ok(serialize_segment_row(&row, children))
+}
+
 pub fn build_router(state: Arc<KnowledgePluginState>) -> Router {
     Router::new()
         .route("/_internal/health", get(internal_health))
         .route("/_internal/manifest", get(internal_manifest))
+        .route(
+            "/_internal/config/global/serialize",
+            post(internal_config_global_serialize),
+        )
+        .route(
+            "/_internal/config/global/validate_and_split",
+            post(internal_config_global_validate_and_split),
+        )
+        .route(
+            "/_internal/config/global/after_save",
+            post(internal_config_global_after_save),
+        )
+        .route(
+            "/_internal/cleanup/providers",
+            get(internal_cleanup_providers),
+        )
+        .route("/_internal/cleanup/preview", post(internal_cleanup_preview))
+        .route("/_internal/cleanup/run", post(internal_cleanup_run))
         .route("/_internal/mcp/{tool_name}/call", post(internal_call_mcp))
         .route(
             "/_internal/services/{service_name}/call",
@@ -1034,47 +683,49 @@ async fn internal_health() -> Json<Value> {
     Json(json!({ "ok": true, "plugin_id": PLUGIN_ID, "version": PLUGIN_VERSION }))
 }
 
-async fn internal_manifest() -> Json<Value> {
+async fn internal_manifest(
+    State(state): State<Arc<KnowledgePluginState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, PluginError> {
+    verify_internal_token(&headers, &state.internal_token)?;
     let manifest: Value = serde_json::from_str(include_str!("../plugin.json"))
-        .unwrap_or_else(|_| json!({ "id": PLUGIN_ID, "version": PLUGIN_VERSION }));
-    Json(manifest)
+        .map_err(|error| PluginError::internal(format!("解析插件清单失败：{error}")))?;
+    Ok(Json(manifest))
 }
 
 async fn get_options(
     State(state): State<Arc<KnowledgePluginState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
-    let project_rows = if caller.is_owner() {
-        sqlx::query(
-            "SELECT id::bigint AS id, name, 'OWNER' AS role
-             FROM public.projects_project
-             ORDER BY id ASC",
-        )
-        .fetch_all(&state.pool)
-        .await
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
+    let viewable_project_ids = list_user_project_ids(&state.pool, &caller, "knowledge.view").await?;
+    let manageable_project_ids =
+        list_user_project_ids(&state.pool, &caller, "knowledge.manage").await?;
+    let viewable_list: Vec<i64> = viewable_project_ids.iter().map(|id| i64::from(*id)).collect();
+
+    let project_rows = if viewable_list.is_empty() {
+        Vec::new()
     } else {
         sqlx::query(
-            "SELECT p.id::bigint AS id, p.name, m.role
-             FROM public.projects_project p
-             JOIN public.projects_projectmember m ON m.project_id = p.id
-             WHERE m.user_id = $1
-             ORDER BY p.id ASC",
+            "SELECT id::bigint AS id, name
+             FROM public.projects_project
+             WHERE id = ANY($1)
+             ORDER BY id ASC",
         )
-        .bind(caller.id)
+        .bind(&viewable_list)
         .fetch_all(&state.pool)
         .await
-    }
-    .map_err(|error| PluginError::internal(format!("查询项目列表失败：{error}")))?;
+        .map_err(|error| PluginError::internal(format!("查询项目列表失败：{error}")))?
+    };
 
     let projects: Vec<Value> = project_rows
         .into_iter()
         .map(|row| {
-            let role: String = row.try_get("role").unwrap_or_default();
+            let id: i64 = row.try_get("id").unwrap_or_default();
             json!({
-                "id": row.try_get::<i64, _>("id").unwrap_or_default(),
+                "id": id,
                 "name": row.try_get::<String, _>("name").unwrap_or_default(),
-                "can_manage": caller.is_owner() || role_rank(&role) >= 2
+                "can_manage": manageable_project_ids.contains(&(id as i32))
             })
         })
         .collect();
@@ -1114,7 +765,7 @@ async fn get_options(
     )
     .fetch_all(&state.pool)
     .await
-    .unwrap_or_default();
+    .map_err(|error| PluginError::internal(format!("查询集成插件状态失败：{error}")))?;
     let mut feishu_enabled = false;
     let mut gitlab_enabled = false;
     for row in integration_rows {
@@ -1149,25 +800,14 @@ async fn get_options(
     })))
 }
 
-fn uploads_root(state: &KnowledgePluginState) -> PathBuf {
-    state
-        .data_directory
-        .clone()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("knowledge_uploads")
-}
-
 async fn upload_file(
     State(state): State<Arc<KnowledgePluginState>>,
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<Value>), PluginError> {
-    let _caller = resolve_caller(&state.pool, &headers).await?;
-    let (config, _) = load_global_config_with_secrets(&state).await?;
-    let max_mb = config
-        .get("max_upload_file_mb")
-        .and_then(Value::as_u64)
-        .unwrap_or(30);
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
+    let runtime_config = load_runtime_global_config(&state).await?;
+    let max_mb = runtime_config.max_upload_file_mb;
     let max_bytes = (max_mb * 1024 * 1024) as usize;
 
     let mut dataset_scope = "staging".to_string();
@@ -1204,45 +844,40 @@ async fn upload_file(
         }
     }
 
+    if let Ok(dataset_id) = Uuid::parse_str(&dataset_scope) {
+        let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
+    } else if !caller.is_platform_owner() {
+        let manageable_projects =
+            list_user_project_ids(&state.pool, &caller, "knowledge.manage").await?;
+        if manageable_projects.is_empty() {
+            return Err(PluginError::forbidden("当前用户没有上传知识库文件的权限。"));
+        }
+    }
+
     let bytes = uploaded_bytes.ok_or_else(|| PluginError::bad_request("请选择需要上传的文件。"))?;
     let extension = uploaded_name
         .rsplit_once('.')
-        .map(|(_, ext)| format!(".{}", ext.to_lowercase()))
+        .map(|(_, suffix)| format!(".{}", suffix.to_ascii_lowercase()))
         .unwrap_or_default();
-    if !SUPPORTED_EXTENSIONS.contains(&extension.as_str()) {
+    if !SUPPORTED_FILE_EXTENSIONS.contains(&extension.as_str()) {
         return Err(PluginError::bad_request(format!(
             "不支持的文件格式 {extension}。"
         )));
     }
-    let file_id = Uuid::now_v7().to_string();
-    let safe_scope: String = dataset_scope
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric() || matches!(*character, '-' | '_'))
-        .collect();
-    let scope_dir = if safe_scope.is_empty() {
-        "staging".to_string()
-    } else {
-        safe_scope
-    };
-    let stored_filename = format!("{file_id}{extension}");
-    let relative_path = format!("{scope_dir}/{stored_filename}");
-    let target_dir = uploads_root(&state).join(&scope_dir);
-    tokio::fs::create_dir_all(&target_dir)
-        .await
-        .map_err(|error| PluginError::internal(format!("创建上传目录失败：{error}")))?;
-    let target_path = target_dir.join(&stored_filename);
-    tokio::fs::write(&target_path, &bytes)
-        .await
-        .map_err(|error| PluginError::internal(format!("保存上传文件失败：{error}")))?;
+
+    let root = resolve_uploads_root(state.data_directory.as_deref())
+        .map_err(PluginError::internal)?;
+    let saved = save_uploaded_file_bytes(&root, &dataset_scope, &uploaded_name, &bytes)
+        .map_err(PluginError::bad_request)?;
 
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "file_id": file_id,
-            "file_name": uploaded_name,
-            "relative_path": relative_path,
-            "extension": extension,
-            "size_bytes": bytes.len()
+            "file_id": saved.file_id,
+            "file_name": saved.file_name,
+            "relative_path": saved.relative_path,
+            "extension": saved.extension,
+            "size_bytes": saved.size_bytes
         })),
     ))
 }
@@ -1252,7 +887,18 @@ async fn estimate_indexing(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let _caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
+    if let Some(raw_dataset_id) = payload
+        .get("dataset_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let dataset_id = Uuid::parse_str(raw_dataset_id)
+            .map_err(|_| PluginError::bad_request("无效的 dataset_id。"))?;
+        let _ = require_dataset_view(&state.pool, &caller, dataset_id).await?;
+    }
+
     let doc_form = payload
         .get("doc_form")
         .and_then(Value::as_str)
@@ -1265,47 +911,79 @@ async fn estimate_indexing(
         .unwrap_or(20)
         .clamp(1, 100) as usize;
 
-    let mut raw_text = payload
-        .get("text")
-        .or_else(|| payload.get("content"))
+    let (raw_texts, parsed_qa) = if let Some(relative_path) = payload
+        .get("relative_path")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if raw_text.trim().is_empty() {
-        if let Some(relative_path) = payload
-            .get("relative_path")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let root = resolve_uploads_root(state.data_directory.as_deref())
+            .map_err(PluginError::internal)?;
+        let stored_path = resolve_stored_file(&root, relative_path)
+            .map_err(PluginError::bad_request)?;
+        let extracted = extract_from_file(&stored_path, doc_form)
+            .map_err(PluginError::bad_request)?;
+        (extracted.texts, extracted.qa_pairs)
+    } else {
+        let raw_text = payload
+            .get("text")
+            .or_else(|| payload.get("content"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            let candidate = uploads_root(&state).join(relative_path);
-            if let Ok(bytes) = tokio::fs::read(&candidate).await {
-                raw_text = String::from_utf8_lossy(&bytes).to_string();
-            }
-        }
-    }
+            .unwrap_or("");
+        let texts = if raw_text.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![raw_text.to_string()]
+        };
+        let qa_pairs: Vec<(String, String)> = payload
+            .get("qa_pairs")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let question = item.get("question")?.as_str()?.trim().to_string();
+                        if question.is_empty() {
+                            return None;
+                        }
+                        let answer = item
+                            .get("answer")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        Some((question, answer))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (texts, qa_pairs)
+    };
 
-    let qa_pairs: Vec<(String, String)> = payload
-        .get("qa_pairs")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let question = item.get("question")?.as_str()?.to_string();
-                    let answer = item
-                        .get("answer")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    Some((question, answer))
-                })
-                .collect()
+    let cleaned_texts: Vec<String> = raw_texts
+        .iter()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| clean_text(text, Some(&normalized_rule)))
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    let cleaned_qa: Vec<(String, String)> = parsed_qa
+        .iter()
+        .map(|(question, answer)| {
+            (
+                clean_text(question, Some(&normalized_rule)),
+                clean_text(answer, Some(&normalized_rule)),
+            )
         })
-        .unwrap_or_default();
+        .filter(|(question, _)| !question.trim().is_empty())
+        .collect();
 
-    let all_segments =
-        split_into_prepared_segments(&raw_text, doc_form, &normalized_rule, &qa_pairs, None);
+    let all_segments = split_texts_into_prepared_segments(
+        &cleaned_texts,
+        doc_form,
+        &normalized_rule,
+        &cleaned_qa,
+        None,
+    );
     let total_segments = all_segments.len();
     let total_words: i64 = all_segments
         .iter()
@@ -1349,9 +1027,9 @@ struct DatasetListQuery {
     keyword: Option<String>,
 }
 
-async fn query_accessible_datasets(
+pub async fn query_accessible_datasets(
     pool: &PgPool,
-    caller: &CallerUser,
+    caller: &AuthenticatedCaller,
     project_id: Option<i32>,
     scope: &str,
     keyword: &str,
@@ -1370,7 +1048,9 @@ async fn query_accessible_datasets(
     let only_shared = scope == "shared";
     let only_external = scope == "external";
 
-    let project_roles = load_user_project_roles(pool, caller).await?;
+    let viewable_projects = list_user_project_ids(pool, caller, "knowledge.view").await?;
+    let manageable_projects = list_user_project_ids(pool, caller, "knowledge.manage").await?;
+
     let rows = sqlx::query(
         "SELECT d.id, d.project_id, COALESCE(p.name, '') AS project_name, d.name, d.description,
                 d.provider, d.permission, d.is_shared, d.indexing_technique, d.doc_form,
@@ -1408,7 +1088,7 @@ async fn query_accessible_datasets(
     .await
     .map_err(|error| PluginError::internal(format!("查询知识库列表失败：{error}")))?;
 
-    let explicit_ids: HashSet<Uuid> = if caller.is_owner() {
+    let explicit_ids: HashSet<Uuid> = if caller.is_platform_owner() {
         HashSet::new()
     } else {
         sqlx::query_scalar::<_, Uuid>(
@@ -1422,7 +1102,7 @@ async fn query_accessible_datasets(
         .collect()
     };
 
-    let has_any_project = !project_roles.is_empty();
+    let has_any_viewable = !viewable_projects.is_empty();
     let mut items = Vec::new();
     for row in rows {
         let id: Uuid = row.try_get("id").unwrap_or_else(|_| Uuid::nil());
@@ -1431,24 +1111,23 @@ async fn query_accessible_datasets(
         let is_shared: bool = row.try_get("is_shared").unwrap_or(false);
         let created_by_id: i64 = row.try_get("created_by_id").unwrap_or_default();
 
-        let can_view = if caller.is_owner() || created_by_id == caller.id {
+        let can_view = if caller.is_platform_owner() || created_by_id == caller.id {
             true
         } else if permission == "only_me" {
             false
         } else if permission == "partial_members" {
-            explicit_ids.contains(&id) || (include_shared && is_shared && has_any_project)
+            explicit_ids.contains(&id) || (include_shared && is_shared && has_any_viewable)
         } else {
-            project_roles.contains_key(&row_project_id)
-                || (include_shared && is_shared && has_any_project)
+            viewable_projects.contains(&row_project_id)
+                || (include_shared && is_shared && has_any_viewable)
         };
         if !can_view {
             continue;
         }
-        let can_manage = if caller.is_owner() || created_by_id == caller.id {
+        let can_manage = if caller.is_platform_owner() || created_by_id == caller.id {
             true
         } else {
-            let rank = project_roles.get(&row_project_id).copied().unwrap_or(0);
-            rank >= 2
+            manageable_projects.contains(&row_project_id)
                 && match permission.as_str() {
                     "only_me" => false,
                     "partial_members" => explicit_ids.contains(&id),
@@ -1465,7 +1144,7 @@ async fn list_datasets(
     headers: HeaderMap,
     Query(query): Query<DatasetListQuery>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let project_id = match query
         .project_id
         .as_deref()
@@ -1490,7 +1169,7 @@ async fn create_dataset(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let project_id = payload
         .get("project_id")
         .and_then(|value| {
@@ -1499,7 +1178,7 @@ async fn create_dataset(
                 .or_else(|| value.as_str().and_then(|text| text.trim().parse::<i64>().ok()))
         })
         .ok_or_else(|| PluginError::bad_request("无效的 project_id。"))? as i32;
-    require_project_rank(&state.pool, &caller, project_id, 2).await?;
+    require_project_action(&state.pool, &caller, project_id, "knowledge.manage").await?;
 
     let name = payload
         .get("name")
@@ -1630,7 +1309,7 @@ async fn get_dataset(
     headers: HeaderMap,
     Path(dataset_id): Path<Uuid>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_view(&state.pool, &caller, dataset_id).await?;
     let serialized = serialize_dataset_by_id(&state.pool, &caller, dataset_id).await?;
     Ok(Json(serialized))
@@ -1642,11 +1321,11 @@ async fn update_dataset(
     Path(dataset_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
 
     let current = sqlx::query(
-        "SELECT name, description, permission, is_shared, indexing_technique,
+        "SELECT name, description, provider, permission, is_shared, indexing_technique,
                 embedding_provider, embedding_model, retrieval_model,
                 built_in_field_enabled, enable_api
          FROM public.knowledge_dataset
@@ -1658,6 +1337,7 @@ async fn update_dataset(
     .await
     .map_err(|error| PluginError::internal(format!("查询知识库失败：{error}")))?;
 
+    let provider: String = current.try_get("provider").unwrap_or_default();
     let mut name: String = current.try_get("name").unwrap_or_default();
     let mut description: String = current.try_get("description").unwrap_or_default();
     let mut permission: String = current.try_get("permission").unwrap_or_default();
@@ -1680,11 +1360,11 @@ async fn update_dataset(
         }
         name = trimmed.chars().take(255).collect();
     }
-    if let Some(raw_desc) = payload.get("description").and_then(Value::as_str) {
-        description = raw_desc.trim().to_string();
+    if let Some(raw_description) = payload.get("description").and_then(Value::as_str) {
+        description = raw_description.trim().to_string();
     }
-    if let Some(raw_perm) = payload.get("permission").and_then(Value::as_str) {
-        let cleaned = raw_perm.trim();
+    if let Some(raw_permission) = payload.get("permission").and_then(Value::as_str) {
+        let cleaned = raw_permission.trim();
         if !matches!(cleaned, "only_me" | "project_members" | "partial_members") {
             return Err(PluginError::bad_request("无效的权限范围。"));
         }
@@ -1693,7 +1373,10 @@ async fn update_dataset(
     if let Some(flag) = payload.get("is_shared").and_then(Value::as_bool) {
         is_shared = flag;
     }
-    if let Some(flag) = payload.get("built_in_field_enabled").and_then(Value::as_bool) {
+    if let Some(flag) = payload
+        .get("built_in_field_enabled")
+        .and_then(Value::as_bool)
+    {
         built_in_field_enabled = flag;
     }
     if let Some(flag) = payload.get("enable_api").and_then(Value::as_bool) {
@@ -1720,6 +1403,9 @@ async fn update_dataset(
             .filter(|value| !value.is_empty())
             .unwrap_or(&indexing_technique)
             .to_string();
+        if !matches!(next_technique.as_str(), "high_quality" | "economy") {
+            return Err(PluginError::bad_request("无效的索引模式。"));
+        }
         let next_provider = payload
             .get("embedding_provider")
             .and_then(Value::as_str)
@@ -1772,6 +1458,10 @@ async fn update_dataset(
     .await
     .map_err(|error| PluginError::internal(format!("更新知识库失败：{error}")))?;
 
+    if needs_reindex && provider == "vendor" {
+        spawn_reindex_dataset(Arc::clone(&state), dataset_id);
+    }
+
     let mut serialized = serialize_dataset_by_id(&state.pool, &caller, dataset_id).await?;
     if let Some(object) = serialized.as_object_mut() {
         object.insert("reindexing".to_string(), json!(needs_reindex));
@@ -1784,8 +1474,46 @@ async fn delete_dataset(
     headers: HeaderMap,
     Path(dataset_id): Path<Uuid>,
 ) -> Result<StatusCode, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
+
+    let provider: String = sqlx::query_scalar(
+        "SELECT provider FROM public.knowledge_dataset WHERE id = $1 LIMIT 1",
+    )
+    .bind(dataset_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| PluginError::internal(format!("查询知识库类型失败：{error}")))?
+    .ok_or_else(|| PluginError::not_found("知识库不存在。"))?;
+
+    let upload_rows = sqlx::query(
+        "SELECT data_source_info
+         FROM public.knowledge_document
+         WHERE dataset_id = $1 AND data_source_type = 'upload_file'",
+    )
+    .bind(dataset_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| PluginError::internal(format!("查询待清理上传文件失败：{error}")))?;
+    let relative_paths: Vec<String> = upload_rows
+        .into_iter()
+        .filter_map(|row| {
+            row.try_get::<Value, _>("data_source_info")
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("relative_path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty())
+                        .map(str::to_string)
+                })
+        })
+        .collect();
+
+    if provider == "vendor" {
+        remove_dataset_from_index(&state, dataset_id).await?;
+    }
 
     let mut transaction = state
         .pool
@@ -1817,6 +1545,15 @@ async fn delete_dataset(
         .commit()
         .await
         .map_err(|error| PluginError::internal(format!("提交删除知识库事务失败：{error}")))?;
+
+    if !relative_paths.is_empty()
+        && let Ok(root) = resolve_uploads_root(state.data_directory.as_deref())
+    {
+        for relative_path in relative_paths {
+            delete_stored_file(&root, &relative_path);
+        }
+    }
+
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1825,7 +1562,7 @@ async fn get_permissions(
     headers: HeaderMap,
     Path(dataset_id): Path<Uuid>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let meta = require_dataset_view(&state.pool, &caller, dataset_id).await?;
 
     let selected_user_ids: Vec<i64> = sqlx::query_scalar(
@@ -1845,7 +1582,7 @@ async fn get_permissions(
          WHERE m.project_id = $1
          ORDER BY m.user_id ASC",
     )
-    .bind(meta.project_id as i64)
+    .bind(i64::from(meta.project_id))
     .fetch_all(&state.pool)
     .await
     .map_err(|error| PluginError::internal(format!("查询项目成员列表失败：{error}")))?;
@@ -1881,7 +1618,7 @@ async fn put_permissions(
     Path(dataset_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
 
     let raw_ids = payload
@@ -1927,11 +1664,15 @@ async fn put_permissions(
     }
 
     if let Some(permission) = payload.get("permission").and_then(Value::as_str) {
+        let cleaned = permission.trim();
+        if !matches!(cleaned, "only_me" | "project_members" | "partial_members") {
+            return Err(PluginError::bad_request("无效的权限范围。"));
+        }
         let _ = sqlx::query(
             "UPDATE public.knowledge_dataset SET permission = $2, updated_by_id = $3, updated_at = NOW() WHERE id = $1",
         )
         .bind(dataset_id)
-        .bind(permission.trim())
+        .bind(cleaned)
         .bind(caller.id)
         .execute(&mut *transaction)
         .await
@@ -1969,7 +1710,7 @@ async fn list_documents(
     Path(dataset_id): Path<Uuid>,
     Query(query): Query<DocumentListQuery>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_view(&state.pool, &caller, dataset_id).await?;
     let pattern = query
         .keyword
@@ -2012,316 +1753,13 @@ async fn list_documents(
     let items: Vec<Value> = rows
         .iter()
         .map(serialize_document_row)
-        .filter(|doc| {
+        .filter(|document| {
             status_filter.is_none_or(|expected| {
-                doc.get("display_status").and_then(Value::as_str) == Some(expected)
+                document.get("display_status").and_then(Value::as_str) == Some(expected)
             })
         })
         .collect();
     Ok(Json(Value::Array(items)))
-}
-
-async fn index_segment_keywords_in_transaction(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    dataset_id: Uuid,
-    document_id: Uuid,
-    segment_id: Uuid,
-    content: &str,
-    answer: &str,
-    explicit_keywords: Option<&[String]>,
-) -> Result<Vec<String>, PluginError> {
-    let _ = sqlx::query("DELETE FROM public.knowledge_keyword_index WHERE segment_id = $1")
-        .bind(segment_id)
-        .execute(&mut **transaction)
-        .await
-        .map_err(|error| PluginError::internal(format!("清理旧关键词索引失败：{error}")))?;
-
-    let combined = format!("{content}\n{answer}");
-    let mut frequencies: HashMap<String, i32> = HashMap::new();
-    for token in tokenize_text(&combined) {
-        *frequencies.entry(token).or_insert(0) += 1;
-    }
-
-    let chosen_keywords: Vec<String> = match explicit_keywords {
-        Some(list) => list
-            .iter()
-            .map(|item| item.trim().to_lowercase().chars().take(128).collect::<String>())
-            .filter(|item| !item.is_empty())
-            .collect(),
-        None => extract_keywords(&combined, 12),
-    };
-    for keyword in &chosen_keywords {
-        let entry = frequencies.entry(keyword.clone()).or_insert(0);
-        if *entry < 2 {
-            *entry = 2;
-        }
-    }
-
-    let mut ranked: Vec<(String, i32)> = frequencies.into_iter().collect();
-    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    ranked.truncate(80);
-
-    for (keyword, term_frequency) in ranked {
-        let _ = sqlx::query(
-            "INSERT INTO public.knowledge_keyword_index
-             (dataset_id, document_id, segment_id, keyword, term_frequency)
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(dataset_id)
-        .bind(document_id)
-        .bind(segment_id)
-        .bind(&keyword)
-        .bind(term_frequency)
-        .execute(&mut **transaction)
-        .await
-        .map_err(|error| PluginError::internal(format!("写入关键词索引失败：{error}")))?;
-    }
-    Ok(chosen_keywords)
-}
-
-async fn persist_document_with_segments(
-    state: &KnowledgePluginState,
-    caller_id: i64,
-    dataset_id: Uuid,
-    name: &str,
-    data_source_type: &str,
-    data_source_info: &Value,
-    doc_form: &str,
-    batch_id: &str,
-    position: i32,
-    process_rule_id: Uuid,
-    prepared_segments: &[PreparedSegment],
-    raw_content_for_hash: &str,
-) -> Result<Uuid, PluginError> {
-    let document_id = Uuid::now_v7();
-    let total_words: i32 = prepared_segments
-        .iter()
-        .map(|segment| segment.word_count)
-        .sum();
-    let total_tokens: i32 = prepared_segments
-        .iter()
-        .map(|segment| segment.tokens)
-        .sum();
-    let content_hash = compute_text_hash(raw_content_for_hash);
-    let truncated_name: String = name.chars().take(255).collect();
-
-    let mut transaction = state
-        .pool
-        .begin()
-        .await
-        .map_err(|error| PluginError::internal(format!("开启文档写入事务失败：{error}")))?;
-
-    let _ = sqlx::query(
-        "INSERT INTO public.knowledge_document
-         (id, dataset_id, position, batch, name, data_source_type, data_source_info,
-          process_rule_id, doc_form, indexing_status, word_count, tokens, indexing_latency,
-          enabled, archived, is_paused, error, doc_metadata, content_hash, created_by_id,
-          processing_started_at, parsing_completed_at, cleaning_completed_at,
-          splitting_completed_at, completed_at, last_synced_at, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'completed', $10, $11, 0.0,
-                 true, false, false, '', '{}'::jsonb, $12, $13,
-                 NOW(), NOW(), NOW(), NOW(), NOW(), NOW(), NOW(), NOW())",
-    )
-    .bind(document_id)
-    .bind(dataset_id)
-    .bind(position)
-    .bind(batch_id)
-    .bind(&truncated_name)
-    .bind(data_source_type)
-    .bind(data_source_info)
-    .bind(process_rule_id)
-    .bind(doc_form)
-    .bind(total_words)
-    .bind(total_tokens)
-    .bind(&content_hash)
-    .bind(caller_id)
-    .execute(&mut *transaction)
-    .await
-    .map_err(|error| PluginError::internal(format!("写入文档记录失败：{error}")))?;
-
-    let mut vector_targets: Vec<(Uuid, String, String)> = Vec::new();
-    for segment in prepared_segments {
-        let segment_id = Uuid::now_v7();
-        let keywords = extract_keywords(&format!("{}\n{}", segment.content, segment.answer), 12);
-        let keywords_json = serde_json::to_value(&keywords).unwrap_or_else(|_| json!([]));
-
-        let _ = sqlx::query(
-            "INSERT INTO public.knowledge_segment
-             (id, dataset_id, document_id, position, content, answer, word_count, tokens,
-              keywords, index_node_id, index_node_hash, enabled, status, hit_count, error,
-              created_by_id, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, true, 'completed', 0, '',
-                     $12, NOW(), NOW())",
-        )
-        .bind(segment_id)
-        .bind(dataset_id)
-        .bind(document_id)
-        .bind(segment.position)
-        .bind(&segment.content)
-        .bind(&segment.answer)
-        .bind(segment.word_count)
-        .bind(segment.tokens)
-        .bind(&keywords_json)
-        .bind(&segment.index_node_id)
-        .bind(&segment.index_node_hash)
-        .bind(caller_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| PluginError::internal(format!("写入分段记录失败：{error}")))?;
-
-        let _ = index_segment_keywords_in_transaction(
-            &mut transaction,
-            dataset_id,
-            document_id,
-            segment_id,
-            &segment.content,
-            &segment.answer,
-            Some(&keywords),
-        )
-        .await?;
-
-        if segment.child_chunks.is_empty() {
-            vector_targets.push((
-                segment_id,
-                segment.index_node_id.clone(),
-                segment.content.clone(),
-            ));
-        } else {
-            for child in &segment.child_chunks {
-                let child_id = Uuid::now_v7();
-                let _ = sqlx::query(
-                    "INSERT INTO public.knowledge_child_chunk
-                     (id, dataset_id, document_id, segment_id, position, content, word_count,
-                      index_node_id, index_node_hash, chunk_type, created_by_id, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'automatic', $10, NOW(), NOW())",
-                )
-                .bind(child_id)
-                .bind(dataset_id)
-                .bind(document_id)
-                .bind(segment_id)
-                .bind(child.position)
-                .bind(&child.content)
-                .bind(child.word_count)
-                .bind(&child.index_node_id)
-                .bind(&child.index_node_hash)
-                .bind(caller_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|error| PluginError::internal(format!("写入子分段记录失败：{error}")))?;
-                vector_targets.push((
-                    segment_id,
-                    child.index_node_id.clone(),
-                    child.content.clone(),
-                ));
-            }
-        }
-    }
-
-    let _ = sqlx::query("UPDATE public.knowledge_dataset SET updated_at = NOW() WHERE id = $1")
-        .bind(dataset_id)
-        .execute(&mut *transaction)
-        .await;
-
-    transaction
-        .commit()
-        .await
-        .map_err(|error| PluginError::internal(format!("提交文档索引事务失败：{error}")))?;
-
-    if !vector_targets.is_empty() {
-        let dataset_meta = sqlx::query(
-            "SELECT indexing_technique, embedding_provider, embedding_model
-             FROM public.knowledge_dataset WHERE id = $1 LIMIT 1",
-        )
-        .bind(dataset_id)
-        .fetch_optional(&state.pool)
-        .await
-        .ok()
-        .flatten();
-        if let Some(row) = dataset_meta {
-            let technique: String = row.try_get("indexing_technique").unwrap_or_default();
-            if technique == "high_quality" {
-                let emb_provider: String = row.try_get("embedding_provider").unwrap_or_default();
-                let emb_model: String = row.try_get("embedding_model").unwrap_or_default();
-                if let Ok((config, secrets)) = load_global_config_with_secrets(state).await {
-                    let runtime_providers = build_runtime_provider_config(&config, &secrets);
-                    let target_provider = if emb_provider.trim().is_empty() {
-                        runtime_providers.default_embedding_provider.as_str()
-                    } else {
-                        emb_provider.trim()
-                    };
-                    if let Some((_, base_url, api_key, models, timeout_seconds)) = runtime_providers
-                        .embedding_providers
-                        .iter()
-                        .find(|(id, _, _, _, _)| id == target_provider)
-                    {
-                        let chosen_model = if !emb_model.trim().is_empty() {
-                            emb_model.trim().to_string()
-                        } else if !runtime_providers.default_embedding_model.trim().is_empty() {
-                            runtime_providers.default_embedding_model.clone()
-                        } else {
-                            models.first().cloned().unwrap_or_default()
-                        };
-                        if !chosen_model.is_empty() {
-                            let texts: Vec<String> = vector_targets
-                                .iter()
-                                .map(|(_, _, content)| content.clone())
-                                .collect();
-                            if let Ok(vectors) = embed_texts_remote(
-                                &state.http_client,
-                                base_url,
-                                api_key,
-                                &chosen_model,
-                                &texts,
-                                *timeout_seconds,
-                            )
-                            .await
-                            {
-                                let mut dimension_written = None;
-                                for ((segment_id, node_id, content), vector) in
-                                    vector_targets.iter().zip(vectors.iter())
-                                {
-                                    let dim = vector.len() as i32;
-                                    dimension_written = Some(dim);
-                                    let _ = sqlx::query(
-                                        "INSERT INTO public.knowledge_vector_entry
-                                         (id, dataset_id, document_id, segment_id, index_node_id,
-                                          dimension, vector_bytes, content, created_at)
-                                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
-                                         ON CONFLICT (dataset_id, index_node_id) DO UPDATE
-                                         SET dimension = EXCLUDED.dimension,
-                                             vector_bytes = EXCLUDED.vector_bytes,
-                                             content = EXCLUDED.content",
-                                    )
-                                    .bind(Uuid::now_v7())
-                                    .bind(dataset_id)
-                                    .bind(document_id)
-                                    .bind(*segment_id)
-                                    .bind(node_id)
-                                    .bind(dim)
-                                    .bind(vector_to_bytes(vector))
-                                    .bind(content)
-                                    .execute(&state.pool)
-                                    .await;
-                                }
-                                if let Some(dim) = dimension_written {
-                                    let _ = sqlx::query(
-                                        "UPDATE public.knowledge_dataset
-                                         SET vector_dimension = $2 WHERE id = $1 AND vector_dimension IS NULL",
-                                    )
-                                    .bind(dataset_id)
-                                    .bind(dim)
-                                    .execute(&state.pool)
-                                    .await;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(document_id)
 }
 
 async fn create_process_rule_record(
@@ -2378,13 +1816,69 @@ async fn dataset_default_doc_form(pool: &PgPool, dataset_id: Uuid) -> Result<Str
     Ok(form.unwrap_or_else(|| "text_model".to_string()))
 }
 
+async fn insert_waiting_document(
+    pool: &PgPool,
+    caller_id: i64,
+    dataset_id: Uuid,
+    name: &str,
+    data_source_type: &str,
+    data_source_info: &Value,
+    doc_form: &str,
+    batch_id: &str,
+    position: i32,
+    process_rule_id: Uuid,
+) -> Result<Uuid, PluginError> {
+    let document_id = Uuid::now_v7();
+    let truncated_name: String = name.chars().take(255).collect();
+    let _ = sqlx::query(
+        "INSERT INTO public.knowledge_document
+         (id, dataset_id, position, batch, name, data_source_type, data_source_info,
+          process_rule_id, doc_form, indexing_status, word_count, tokens, indexing_latency,
+          enabled, archived, is_paused, error, doc_metadata, content_hash, created_by_id,
+          created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'waiting', 0, 0, NULL,
+                 true, false, false, '', '{}'::jsonb, '', $10, NOW(), NOW())",
+    )
+    .bind(document_id)
+    .bind(dataset_id)
+    .bind(position)
+    .bind(batch_id)
+    .bind(&truncated_name)
+    .bind(data_source_type)
+    .bind(data_source_info)
+    .bind(process_rule_id)
+    .bind(doc_form)
+    .bind(caller_id)
+    .execute(pool)
+    .await
+    .map_err(|error| PluginError::internal(format!("创建知识库文档记录失败：{error}")))?;
+    Ok(document_id)
+}
+
+async fn dispatch_document_indexing(
+    state: Arc<KnowledgePluginState>,
+    document_id: Uuid,
+    caller_headers: CallerForwardHeaders,
+    skip_if_unchanged: bool,
+    sync_execute: bool,
+) -> Result<(), PluginError> {
+    if sync_execute {
+        index_document(state, document_id, caller_headers, skip_if_unchanged)
+            .await
+            .map_err(PluginError::bad_request)?;
+    } else {
+        spawn_index_document(state, document_id, caller_headers, skip_if_unchanged);
+    }
+    Ok(())
+}
+
 async fn create_document_by_text(
     State(state): State<Arc<KnowledgePluginState>>,
     headers: HeaderMap,
     Path(dataset_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
 
     let name = payload
@@ -2397,23 +1891,10 @@ async fn create_document_by_text(
         .or_else(|| payload.get("content"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let qa_pairs: Vec<(String, String)> = payload
+    let qa_pairs = payload
         .get("qa_pairs")
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let question = item.get("question")?.as_str()?.to_string();
-                    let answer = item
-                        .get("answer")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    Some((question, answer))
-                })
-                .collect()
-        })
+        .cloned()
         .unwrap_or_default();
 
     if name.is_empty() {
@@ -2430,7 +1911,7 @@ async fn create_document_by_text(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(&default_form);
-    let (rule_id, normalized_rule) = create_process_rule_record(
+    let (rule_id, _) = create_process_rule_record(
         &state.pool,
         dataset_id,
         caller.id,
@@ -2438,15 +1919,19 @@ async fn create_document_by_text(
         doc_form,
     )
     .await?;
-    let batch_id: String = Uuid::now_v7().simple().to_string().chars().take(16).collect();
+    let batch_id: String = Uuid::now_v7()
+        .simple()
+        .to_string()
+        .chars()
+        .take(16)
+        .collect();
     let position = next_document_position(&state.pool, dataset_id).await?;
-    let prepared = split_into_prepared_segments(text, doc_form, &normalized_rule, &qa_pairs, None);
     let data_source_info = json!({
         "text": text,
-        "qa_pairs": payload.get("qa_pairs").cloned().unwrap_or_else(|| json!([]))
+        "qa_pairs": qa_pairs
     });
-    let document_id = persist_document_with_segments(
-        &state,
+    let document_id = insert_waiting_document(
+        &state.pool,
         caller.id,
         dataset_id,
         name,
@@ -2456,8 +1941,20 @@ async fn create_document_by_text(
         &batch_id,
         position,
         rule_id,
-        &prepared,
-        text,
+    )
+    .await?;
+
+    let sync_execute = payload
+        .get("sync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let caller_headers = CallerForwardHeaders::from_headers(&headers);
+    dispatch_document_indexing(
+        Arc::clone(&state),
+        document_id,
+        caller_headers,
+        false,
+        sync_execute,
     )
     .await?;
 
@@ -2477,7 +1974,7 @@ async fn create_documents_by_file(
     Path(dataset_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
     let files = payload
         .get("files")
@@ -2485,25 +1982,8 @@ async fn create_documents_by_file(
         .filter(|items| !items.is_empty())
         .ok_or_else(|| PluginError::bad_request("请至少提供一个已上传文件。"))?;
 
-    let default_form = dataset_default_doc_form(&state.pool, dataset_id).await?;
-    let doc_form = payload
-        .get("doc_form")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(&default_form);
-    let (rule_id, normalized_rule) = create_process_rule_record(
-        &state.pool,
-        dataset_id,
-        caller.id,
-        payload.get("process_rule"),
-        doc_form,
-    )
-    .await?;
-    let batch_id: String = Uuid::now_v7().simple().to_string().chars().take(16).collect();
-    let mut position = next_document_position(&state.pool, dataset_id).await?;
-    let mut created_documents = Vec::new();
-
+    let root =
+        resolve_uploads_root(state.data_directory.as_deref()).map_err(PluginError::internal)?;
     for file_item in files {
         let relative_path = file_item
             .get("relative_path")
@@ -2513,18 +1993,50 @@ async fn create_documents_by_file(
         if relative_path.is_empty() {
             return Err(PluginError::bad_request("文件项缺少 relative_path。"));
         }
+        let _ = resolve_stored_file(&root, relative_path).map_err(PluginError::bad_request)?;
+    }
+
+    let default_form = dataset_default_doc_form(&state.pool, dataset_id).await?;
+    let doc_form = payload
+        .get("doc_form")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&default_form);
+    let (rule_id, _) = create_process_rule_record(
+        &state.pool,
+        dataset_id,
+        caller.id,
+        payload.get("process_rule"),
+        doc_form,
+    )
+    .await?;
+    let batch_id: String = Uuid::now_v7()
+        .simple()
+        .to_string()
+        .chars()
+        .take(16)
+        .collect();
+    let mut position = next_document_position(&state.pool, dataset_id).await?;
+    let sync_execute = payload
+        .get("sync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let caller_headers = CallerForwardHeaders::from_headers(&headers);
+    let mut created_ids = Vec::new();
+
+    for file_item in files {
+        let relative_path = file_item
+            .get("relative_path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let file_name = file_item
             .get("file_name")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| relative_path.rsplit('/').next().unwrap_or(relative_path));
-        let full_path = uploads_root(&state).join(relative_path);
-        let raw_text = tokio::fs::read(&full_path)
-            .await
-            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-            .unwrap_or_default();
-        let prepared = split_into_prepared_segments(&raw_text, doc_form, &normalized_rule, &[], None);
         let data_source_info = json!({
             "file_id": file_item.get("file_id").and_then(Value::as_str).unwrap_or(""),
             "file_name": file_name,
@@ -2532,8 +2044,8 @@ async fn create_documents_by_file(
             "extension": file_item.get("extension").and_then(Value::as_str).unwrap_or(""),
             "size_bytes": file_item.get("size_bytes").and_then(Value::as_i64).unwrap_or(0)
         });
-        let document_id = persist_document_with_segments(
-            &state,
+        let document_id = insert_waiting_document(
+            &state.pool,
             caller.id,
             dataset_id,
             file_name,
@@ -2543,12 +2055,24 @@ async fn create_documents_by_file(
             &batch_id,
             position,
             rule_id,
-            &prepared,
-            &raw_text,
         )
         .await?;
         position += 1;
-        created_documents.push(serialize_document_by_id(&state.pool, dataset_id, document_id).await?);
+        created_ids.push(document_id);
+    }
+
+    let mut created_documents = Vec::with_capacity(created_ids.len());
+    for document_id in created_ids {
+        dispatch_document_indexing(
+            Arc::clone(&state),
+            document_id,
+            caller_headers.clone(),
+            false,
+            sync_execute,
+        )
+        .await?;
+        created_documents
+            .push(serialize_document_by_id(&state.pool, dataset_id, document_id).await?);
     }
 
     Ok((
@@ -2566,7 +2090,7 @@ async fn create_documents_by_feishu(
     Path(dataset_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
     let mut items = payload
         .get("items")
@@ -2585,7 +2109,9 @@ async fn create_documents_by_feishu(
         })];
     }
     if items.is_empty() {
-        return Err(PluginError::bad_request("请提供至少一个飞书文档链接或 Token。"));
+        return Err(PluginError::bad_request(
+            "请提供至少一个飞书文档链接或 Token。",
+        ));
     }
 
     let default_form = dataset_default_doc_form(&state.pool, dataset_id).await?;
@@ -2595,7 +2121,7 @@ async fn create_documents_by_feishu(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(&default_form);
-    let (rule_id, normalized_rule) = create_process_rule_record(
+    let (rule_id, _) = create_process_rule_record(
         &state.pool,
         dataset_id,
         caller.id,
@@ -2603,9 +2129,19 @@ async fn create_documents_by_feishu(
         doc_form,
     )
     .await?;
-    let batch_id: String = Uuid::now_v7().simple().to_string().chars().take(16).collect();
+    let batch_id: String = Uuid::now_v7()
+        .simple()
+        .to_string()
+        .chars()
+        .take(16)
+        .collect();
     let mut position = next_document_position(&state.pool, dataset_id).await?;
-    let mut created_documents = Vec::new();
+    let sync_execute = payload
+        .get("sync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let caller_headers = CallerForwardHeaders::from_headers(&headers);
+    let mut created_ids = Vec::new();
 
     for item in items {
         let url_or_token = item
@@ -2623,10 +2159,8 @@ async fn create_documents_by_feishu(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| url_or_token.rsplit('/').next().unwrap_or("飞书文档"));
-        let content = item.get("content").and_then(Value::as_str).unwrap_or("");
-        let prepared = split_into_prepared_segments(content, doc_form, &normalized_rule, &[], None);
-        let document_id = persist_document_with_segments(
-            &state,
+        let document_id = insert_waiting_document(
+            &state.pool,
             caller.id,
             dataset_id,
             title,
@@ -2636,17 +2170,30 @@ async fn create_documents_by_feishu(
             &batch_id,
             position,
             rule_id,
-            &prepared,
-            content,
         )
         .await?;
         position += 1;
-        created_documents.push(serialize_document_by_id(&state.pool, dataset_id, document_id).await?);
+        created_ids.push(document_id);
     }
 
-    if created_documents.is_empty() {
+    if created_ids.is_empty() {
         return Err(PluginError::bad_request("未找到有效的飞书文档条目。"));
     }
+
+    let mut created_documents = Vec::with_capacity(created_ids.len());
+    for document_id in created_ids {
+        dispatch_document_indexing(
+            Arc::clone(&state),
+            document_id,
+            caller_headers.clone(),
+            false,
+            sync_execute,
+        )
+        .await?;
+        created_documents
+            .push(serialize_document_by_id(&state.pool, dataset_id, document_id).await?);
+    }
+
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -2662,7 +2209,7 @@ async fn create_documents_by_gitlab(
     Path(dataset_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
     let repository_id = payload
         .get("repository_id")
@@ -2673,7 +2220,7 @@ async fn create_documents_by_gitlab(
         .and_then(Value::as_array)
         .filter(|items| !items.is_empty())
         .ok_or_else(|| PluginError::bad_request("请至少选择一个 GitLab 文档路径。"))?;
-    let ref_name = payload
+    let reference_name = payload
         .get("ref")
         .and_then(Value::as_str)
         .unwrap_or("")
@@ -2690,7 +2237,7 @@ async fn create_documents_by_gitlab(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(&default_form);
-    let (rule_id, normalized_rule) = create_process_rule_record(
+    let (rule_id, _) = create_process_rule_record(
         &state.pool,
         dataset_id,
         caller.id,
@@ -2698,9 +2245,19 @@ async fn create_documents_by_gitlab(
         doc_form,
     )
     .await?;
-    let batch_id: String = Uuid::now_v7().simple().to_string().chars().take(16).collect();
+    let batch_id: String = Uuid::now_v7()
+        .simple()
+        .to_string()
+        .chars()
+        .take(16)
+        .collect();
     let mut position = next_document_position(&state.pool, dataset_id).await?;
-    let mut created_documents = Vec::new();
+    let sync_execute = payload
+        .get("sync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let caller_headers = CallerForwardHeaders::from_headers(&headers);
+    let mut created_ids = Vec::new();
 
     for raw_path in file_paths {
         let file_path = raw_path
@@ -2711,9 +2268,8 @@ async fn create_documents_by_gitlab(
         if file_path.is_empty() {
             continue;
         }
-        let prepared = split_into_prepared_segments("", doc_form, &normalized_rule, &[], None);
-        let document_id = persist_document_with_segments(
-            &state,
+        let document_id = insert_waiting_document(
+            &state.pool,
             caller.id,
             dataset_id,
             file_path,
@@ -2721,19 +2277,35 @@ async fn create_documents_by_gitlab(
             &json!({
                 "repository_id": repository_id,
                 "repository_name": repository_name,
-                "ref": ref_name,
+                "ref": reference_name,
                 "file_path": file_path
             }),
             doc_form,
             &batch_id,
             position,
             rule_id,
-            &prepared,
-            "",
         )
         .await?;
         position += 1;
-        created_documents.push(serialize_document_by_id(&state.pool, dataset_id, document_id).await?);
+        created_ids.push(document_id);
+    }
+
+    if created_ids.is_empty() {
+        return Err(PluginError::bad_request("未找到有效的 GitLab 文件路径。"));
+    }
+
+    let mut created_documents = Vec::with_capacity(created_ids.len());
+    for document_id in created_ids {
+        dispatch_document_indexing(
+            Arc::clone(&state),
+            document_id,
+            caller_headers.clone(),
+            false,
+            sync_execute,
+        )
+        .await?;
+        created_documents
+            .push(serialize_document_by_id(&state.pool, dataset_id, document_id).await?);
     }
 
     Ok((
@@ -2751,7 +2323,7 @@ async fn create_documents_by_web(
     Path(dataset_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
     let mut urls: Vec<String> = payload
         .get("urls")
@@ -2759,7 +2331,12 @@ async fn create_documents_by_web(
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -2775,6 +2352,17 @@ async fn create_documents_by_web(
         return Err(PluginError::bad_request("请提供至少一个网页 URL。"));
     }
 
+    let runtime_config = load_runtime_global_config(&state).await?;
+    for target_url in &urls {
+        let _ = validate_outbound_url(
+            target_url,
+            runtime_config.web_crawler.block_private_networks,
+            &runtime_config.web_crawler.allowed_hosts,
+        )
+        .await
+        .map_err(PluginError::bad_request)?;
+    }
+
     let default_form = dataset_default_doc_form(&state.pool, dataset_id).await?;
     let doc_form = payload
         .get("doc_form")
@@ -2782,7 +2370,7 @@ async fn create_documents_by_web(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(&default_form);
-    let (rule_id, normalized_rule) = create_process_rule_record(
+    let (rule_id, _) = create_process_rule_record(
         &state.pool,
         dataset_id,
         caller.id,
@@ -2790,27 +2378,23 @@ async fn create_documents_by_web(
         doc_form,
     )
     .await?;
-    let batch_id: String = Uuid::now_v7().simple().to_string().chars().take(16).collect();
+    let batch_id: String = Uuid::now_v7()
+        .simple()
+        .to_string()
+        .chars()
+        .take(16)
+        .collect();
     let mut position = next_document_position(&state.pool, dataset_id).await?;
-    let mut created_documents = Vec::new();
+    let sync_execute = payload
+        .get("sync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let caller_headers = CallerForwardHeaders::from_headers(&headers);
+    let mut created_ids = Vec::new();
 
     for target_url in urls {
-        let fetched_text = match state
-            .http_client
-            .get(&target_url)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => {
-                response.text().await.unwrap_or_default()
-            }
-            _ => String::new(),
-        };
-        let prepared =
-            split_into_prepared_segments(&fetched_text, doc_form, &normalized_rule, &[], None);
-        let document_id = persist_document_with_segments(
-            &state,
+        let document_id = insert_waiting_document(
+            &state.pool,
             caller.id,
             dataset_id,
             &target_url,
@@ -2820,12 +2404,24 @@ async fn create_documents_by_web(
             &batch_id,
             position,
             rule_id,
-            &prepared,
-            &fetched_text,
         )
         .await?;
         position += 1;
-        created_documents.push(serialize_document_by_id(&state.pool, dataset_id, document_id).await?);
+        created_ids.push(document_id);
+    }
+
+    let mut created_documents = Vec::with_capacity(created_ids.len());
+    for document_id in created_ids {
+        dispatch_document_indexing(
+            Arc::clone(&state),
+            document_id,
+            caller_headers.clone(),
+            false,
+            sync_execute,
+        )
+        .await?;
+        created_documents
+            .push(serialize_document_by_id(&state.pool, dataset_id, document_id).await?);
     }
 
     Ok((
@@ -2842,7 +2438,7 @@ async fn get_batch_indexing_status(
     headers: HeaderMap,
     Path((dataset_id, batch)): Path<(Uuid, String)>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_view(&state.pool, &caller, dataset_id).await?;
     let rows = sqlx::query(
         "SELECT d.id, d.name, d.indexing_status, d.enabled, d.archived, d.is_paused,
@@ -2890,7 +2486,7 @@ async fn get_document(
     headers: HeaderMap,
     Path((dataset_id, document_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_view(&state.pool, &caller, dataset_id).await?;
     let document = serialize_document_by_id(&state.pool, dataset_id, document_id).await?;
     Ok(Json(document))
@@ -2902,7 +2498,7 @@ async fn update_document(
     Path((dataset_id, document_id)): Path<(Uuid, Uuid)>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
 
     let existing = sqlx::query(
@@ -2951,8 +2547,40 @@ async fn delete_document(
     headers: HeaderMap,
     Path((dataset_id, document_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
+
+    let existing = sqlx::query(
+        "SELECT data_source_type, data_source_info
+         FROM public.knowledge_document
+         WHERE id = $1 AND dataset_id = $2
+         LIMIT 1",
+    )
+    .bind(document_id)
+    .bind(dataset_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| PluginError::internal(format!("查询待删除文档失败：{error}")))?
+    .ok_or_else(|| PluginError::not_found("文档不存在。"))?;
+
+    let data_source_type: String = existing.try_get("data_source_type").unwrap_or_default();
+    let relative_path = if data_source_type == "upload_file" {
+        existing
+            .try_get::<Value, _>("data_source_info")
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("relative_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_string)
+            })
+    } else {
+        None
+    };
+
+    remove_document_from_index(&state, dataset_id, document_id).await?;
 
     let mut transaction = state
         .pool
@@ -2979,7 +2607,56 @@ async fn delete_document(
         .commit()
         .await
         .map_err(|error| PluginError::internal(format!("提交删除文档事务失败：{error}")))?;
+
+    if let Some(path) = relative_path
+        && let Ok(root) = resolve_uploads_root(state.data_directory.as_deref())
+    {
+        delete_stored_file(&root, &path);
+    }
+
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn reindex_enabled_document_segments(
+    state: &KnowledgePluginState,
+    dataset_id: Uuid,
+    document_id: Uuid,
+) -> Result<(), PluginError> {
+    let rows = sqlx::query(
+        "SELECT id, keywords
+         FROM public.knowledge_segment
+         WHERE dataset_id = $1 AND document_id = $2 AND enabled = true
+         ORDER BY position ASC",
+    )
+    .bind(dataset_id)
+    .bind(document_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| PluginError::internal(format!("查询文档启用分段失败：{error}")))?;
+
+    for row in rows {
+        let segment_id: Uuid = row
+            .try_get("id")
+            .map_err(|error| PluginError::internal(error.to_string()))?;
+        let keywords: Vec<String> = row
+            .try_get::<Value, _>("keywords")
+            .ok()
+            .and_then(|value| value.as_array().cloned())
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let explicit = if keywords.is_empty() {
+            None
+        } else {
+            Some(keywords.as_slice())
+        };
+        index_single_segment(state, dataset_id, document_id, segment_id, explicit).await?;
+    }
+    Ok(())
 }
 
 async fn document_action(
@@ -2988,77 +2665,115 @@ async fn document_action(
     Path((dataset_id, document_id)): Path<(Uuid, Uuid)>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
     let action = payload
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
+    let sync_execute = payload
+        .get("sync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
-    let affected = match action {
-        "enable" => sqlx::query(
-            "UPDATE public.knowledge_document SET enabled = true, updated_at = NOW() WHERE id = $1 AND dataset_id = $2",
-        )
-        .bind(document_id)
-        .bind(dataset_id)
-        .execute(&state.pool)
-        .await
-        .map_err(|error| PluginError::internal(format!("启用文档失败：{error}")))?
-        .rows_affected(),
-        "disable" => sqlx::query(
-            "UPDATE public.knowledge_document SET enabled = false, updated_at = NOW() WHERE id = $1 AND dataset_id = $2",
-        )
-        .bind(document_id)
-        .bind(dataset_id)
-        .execute(&state.pool)
-        .await
-        .map_err(|error| PluginError::internal(format!("停用文档失败：{error}")))?
-        .rows_affected(),
-        "archive" => sqlx::query(
-            "UPDATE public.knowledge_document SET archived = true, updated_at = NOW() WHERE id = $1 AND dataset_id = $2",
-        )
-        .bind(document_id)
-        .bind(dataset_id)
-        .execute(&state.pool)
-        .await
-        .map_err(|error| PluginError::internal(format!("归档文档失败：{error}")))?
-        .rows_affected(),
-        "unarchive" => sqlx::query(
-            "UPDATE public.knowledge_document SET archived = false, updated_at = NOW() WHERE id = $1 AND dataset_id = $2",
-        )
-        .bind(document_id)
-        .bind(dataset_id)
-        .execute(&state.pool)
-        .await
-        .map_err(|error| PluginError::internal(format!("取消归档文档失败：{error}")))?
-        .rows_affected(),
-        "pause" => sqlx::query(
-            "UPDATE public.knowledge_document SET is_paused = true, indexing_status = 'paused', updated_at = NOW() WHERE id = $1 AND dataset_id = $2",
-        )
-        .bind(document_id)
-        .bind(dataset_id)
-        .execute(&state.pool)
-        .await
-        .map_err(|error| PluginError::internal(format!("暂停文档索引失败：{error}")))?
-        .rows_affected(),
-        "resume" | "retry" | "sync" => sqlx::query(
-            "UPDATE public.knowledge_document
-             SET is_paused = false, indexing_status = 'completed', error = '', last_synced_at = NOW(), updated_at = NOW()
-             WHERE id = $1 AND dataset_id = $2",
-        )
-        .bind(document_id)
-        .bind(dataset_id)
-        .execute(&state.pool)
-        .await
-        .map_err(|error| PluginError::internal(format!("同步或重试文档失败：{error}")))?
-        .rows_affected(),
-        other => return Err(PluginError::bad_request(format!("不支持的文档操作：{other}。"))),
+    let existing_enabled: Option<bool> = sqlx::query_scalar(
+        "SELECT enabled FROM public.knowledge_document WHERE id = $1 AND dataset_id = $2 LIMIT 1",
+    )
+    .bind(document_id)
+    .bind(dataset_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| PluginError::internal(format!("查询文档状态失败：{error}")))?;
+    let Some(was_enabled) = existing_enabled else {
+        return Err(PluginError::not_found("文档不存在。"));
     };
 
-    if affected == 0 {
-        return Err(PluginError::not_found("文档不存在。"));
+    match action {
+        "enable" => {
+            let _ = sqlx::query(
+                "UPDATE public.knowledge_document SET enabled = true, updated_at = NOW() WHERE id = $1 AND dataset_id = $2",
+            )
+            .bind(document_id)
+            .bind(dataset_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|error| PluginError::internal(format!("启用文档失败：{error}")))?;
+            reindex_enabled_document_segments(&state, dataset_id, document_id).await?;
+        }
+        "disable" => {
+            let _ = sqlx::query(
+                "UPDATE public.knowledge_document SET enabled = false, updated_at = NOW() WHERE id = $1 AND dataset_id = $2",
+            )
+            .bind(document_id)
+            .bind(dataset_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|error| PluginError::internal(format!("停用文档失败：{error}")))?;
+            remove_document_from_index(&state, dataset_id, document_id).await?;
+        }
+        "archive" => {
+            let _ = sqlx::query(
+                "UPDATE public.knowledge_document SET archived = true, updated_at = NOW() WHERE id = $1 AND dataset_id = $2",
+            )
+            .bind(document_id)
+            .bind(dataset_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|error| PluginError::internal(format!("归档文档失败：{error}")))?;
+            remove_document_from_index(&state, dataset_id, document_id).await?;
+        }
+        "unarchive" => {
+            let _ = sqlx::query(
+                "UPDATE public.knowledge_document SET archived = false, updated_at = NOW() WHERE id = $1 AND dataset_id = $2",
+            )
+            .bind(document_id)
+            .bind(dataset_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|error| PluginError::internal(format!("取消归档文档失败：{error}")))?;
+            if was_enabled {
+                reindex_enabled_document_segments(&state, dataset_id, document_id).await?;
+            }
+        }
+        "pause" => {
+            let _ = sqlx::query(
+                "UPDATE public.knowledge_document SET is_paused = true, indexing_status = 'paused', updated_at = NOW() WHERE id = $1 AND dataset_id = $2",
+            )
+            .bind(document_id)
+            .bind(dataset_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|error| PluginError::internal(format!("暂停文档索引失败：{error}")))?;
+        }
+        "resume" | "retry" | "sync" => {
+            let _ = sqlx::query(
+                "UPDATE public.knowledge_document
+                 SET is_paused = false, indexing_status = 'waiting', error = '', updated_at = NOW()
+                 WHERE id = $1 AND dataset_id = $2",
+            )
+            .bind(document_id)
+            .bind(dataset_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|error| PluginError::internal(format!("重置文档索引状态失败：{error}")))?;
+            let caller_headers = CallerForwardHeaders::from_headers(&headers);
+            dispatch_document_indexing(
+                Arc::clone(&state),
+                document_id,
+                caller_headers,
+                action == "sync",
+                sync_execute,
+            )
+            .await?;
+        }
+        other => {
+            return Err(PluginError::bad_request(format!(
+                "不支持的文档操作：{other}。"
+            )));
+        }
     }
+
     let document = serialize_document_by_id(&state.pool, dataset_id, document_id).await?;
     Ok(Json(document))
 }
@@ -3075,7 +2790,7 @@ async fn list_segments(
     Path((dataset_id, document_id)): Path<(Uuid, Uuid)>,
     Query(query): Query<SegmentListQuery>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_view(&state.pool, &caller, dataset_id).await?;
 
     let pattern = query
@@ -3152,8 +2867,35 @@ async fn create_segment(
     Path((dataset_id, document_id)): Path<(Uuid, Uuid)>,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
+
+    let document_row = sqlx::query(
+        "SELECT d.doc_form, pr.mode AS process_rule_mode, pr.rules AS process_rule_rules
+         FROM public.knowledge_document d
+         LEFT JOIN public.knowledge_process_rule pr ON pr.id = d.process_rule_id
+         WHERE d.id = $1 AND d.dataset_id = $2
+         LIMIT 1",
+    )
+    .bind(document_id)
+    .bind(dataset_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| PluginError::internal(format!("查询所属文档失败：{error}")))?
+    .ok_or_else(|| PluginError::not_found("文档不存在。"))?;
+
+    let doc_form: String = document_row
+        .try_get("doc_form")
+        .unwrap_or_else(|_| "text_model".to_string());
+    let process_rule_mode: Option<String> = document_row.try_get("process_rule_mode").ok().flatten();
+    let process_rule_rules: Option<Value> =
+        document_row.try_get("process_rule_rules").ok().flatten();
+    let raw_rule = process_rule_mode.map(|mode| {
+        json!({
+            "mode": mode,
+            "rules": process_rule_rules.unwrap_or_else(|| json!({}))
+        })
+    });
 
     let content = payload
         .get("content")
@@ -3174,7 +2916,12 @@ async fn create_segment(
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                })
                 .collect()
         });
 
@@ -3193,18 +2940,12 @@ async fn create_segment(
     let index_node_id = Uuid::now_v7().to_string();
     let index_node_hash = compute_text_hash(content);
 
-    let mut transaction = state
-        .pool
-        .begin()
-        .await
-        .map_err(|error| PluginError::internal(format!("开启创建分段事务失败：{error}")))?;
-
     let _ = sqlx::query(
         "INSERT INTO public.knowledge_segment
          (id, dataset_id, document_id, position, content, answer, word_count, tokens,
           keywords, index_node_id, index_node_hash, enabled, status, hit_count, error,
           created_by_id, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '[]'::jsonb, $9, $10, true, 'completed', 0, '',
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '[]'::jsonb, $9, $10, true, 'indexing', 0, '',
                  $11, NOW(), NOW())",
     )
     .bind(segment_id)
@@ -3218,51 +2959,50 @@ async fn create_segment(
     .bind(&index_node_id)
     .bind(&index_node_hash)
     .bind(caller.id)
-    .execute(&mut *transaction)
+    .execute(&state.pool)
     .await
     .map_err(|error| PluginError::internal(format!("创建分段失败：{error}")))?;
 
-    let keywords = index_segment_keywords_in_transaction(
-        &mut transaction,
+    if doc_form == "hierarchical_model" {
+        let normalized_rule = normalize_process_rule(raw_rule.as_ref(), &doc_form);
+        let prepared =
+            split_into_prepared_segments(content, &doc_form, &normalized_rule, &[], Some(1));
+        if let Some(first) = prepared.first() {
+            for child in &first.child_chunks {
+                let _ = sqlx::query(
+                    "INSERT INTO public.knowledge_child_chunk
+                     (id, dataset_id, document_id, segment_id, position, content, word_count,
+                      index_node_id, index_node_hash, chunk_type, created_by_id, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'automatic', $10, NOW(), NOW())",
+                )
+                .bind(Uuid::now_v7())
+                .bind(dataset_id)
+                .bind(document_id)
+                .bind(segment_id)
+                .bind(child.position)
+                .bind(&child.content)
+                .bind(child.word_count)
+                .bind(&child.index_node_id)
+                .bind(&child.index_node_hash)
+                .bind(caller.id)
+                .execute(&state.pool)
+                .await
+                .map_err(|error| PluginError::internal(format!("创建自动子分段失败：{error}")))?;
+            }
+        }
+    }
+
+    index_single_segment(
+        &state,
         dataset_id,
         document_id,
         segment_id,
-        content,
-        answer,
         explicit_keywords.as_deref(),
     )
     .await?;
 
-    let row = sqlx::query(
-        "UPDATE public.knowledge_segment
-         SET keywords = $2
-         WHERE id = $1
-         RETURNING id, dataset_id, document_id, position, content, answer, word_count, tokens,
-                   keywords, enabled, status, hit_count, error, created_at, updated_at",
-    )
-    .bind(segment_id)
-    .bind(serde_json::to_value(&keywords).unwrap_or_else(|_| json!([])))
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|error| PluginError::internal(format!("更新分段关键词失败：{error}")))?;
-
-    let _ = sqlx::query(
-        "UPDATE public.knowledge_document
-         SET word_count = word_count + $2, tokens = tokens + $3, updated_at = NOW()
-         WHERE id = $1",
-    )
-    .bind(document_id)
-    .bind(word_count)
-    .bind(tokens)
-    .execute(&mut *transaction)
-    .await;
-
-    transaction
-        .commit()
-        .await
-        .map_err(|error| PluginError::internal(format!("提交创建分段事务失败：{error}")))?;
-
-    Ok((StatusCode::CREATED, Json(serialize_segment_row(&row, Vec::new()))))
+    let serialized = serialize_segment_by_id(&state.pool, dataset_id, document_id, segment_id).await?;
+    Ok((StatusCode::CREATED, Json(serialized)))
 }
 
 async fn update_segment(
@@ -3271,7 +3011,7 @@ async fn update_segment(
     Path((dataset_id, document_id, segment_id)): Path<(Uuid, Uuid, Uuid)>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
 
     let existing = sqlx::query(
@@ -3313,37 +3053,23 @@ async fn update_segment(
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                })
                 .collect()
         });
 
     let word_count = (content.chars().count() + answer.chars().count()) as i32;
     let tokens = estimate_token_count(&format!("{content}\n{answer}"));
 
-    let mut transaction = state
-        .pool
-        .begin()
-        .await
-        .map_err(|error| PluginError::internal(format!("开启更新分段事务失败：{error}")))?;
-
-    let keywords = index_segment_keywords_in_transaction(
-        &mut transaction,
-        dataset_id,
-        document_id,
-        segment_id,
-        &content,
-        &answer,
-        explicit_keywords.as_deref(),
-    )
-    .await?;
-
-    let updated = sqlx::query(
+    let _ = sqlx::query(
         "UPDATE public.knowledge_segment
-         SET content = $4, answer = $5, enabled = $6, keywords = $7,
-             word_count = $8, tokens = $9, index_node_hash = $10, updated_at = NOW()
-         WHERE id = $1 AND dataset_id = $2 AND document_id = $3
-         RETURNING id, dataset_id, document_id, position, content, answer, word_count, tokens,
-                   keywords, enabled, status, hit_count, error, created_at, updated_at",
+         SET content = $4, answer = $5, enabled = $6,
+             word_count = $7, tokens = $8, index_node_hash = $9, updated_at = NOW()
+         WHERE id = $1 AND dataset_id = $2 AND document_id = $3",
     )
     .bind(segment_id)
     .bind(dataset_id)
@@ -3351,32 +3077,24 @@ async fn update_segment(
     .bind(&content)
     .bind(&answer)
     .bind(enabled)
-    .bind(serde_json::to_value(&keywords).unwrap_or_else(|_| json!([])))
     .bind(word_count)
     .bind(tokens)
     .bind(&index_node_hash)
-    .fetch_one(&mut *transaction)
+    .execute(&state.pool)
     .await
     .map_err(|error| PluginError::internal(format!("更新分段失败：{error}")))?;
 
-    let child_rows = sqlx::query(
-        "SELECT id, segment_id, position, content, word_count, chunk_type, created_at, updated_at
-         FROM public.knowledge_child_chunk
-         WHERE segment_id = $1
-         ORDER BY position ASC, created_at ASC",
+    index_single_segment(
+        &state,
+        dataset_id,
+        document_id,
+        segment_id,
+        explicit_keywords.as_deref(),
     )
-    .bind(segment_id)
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| PluginError::internal(format!("查询子分段失败：{error}")))?;
+    .await?;
 
-    transaction
-        .commit()
-        .await
-        .map_err(|error| PluginError::internal(format!("提交更新分段事务失败：{error}")))?;
-
-    let children: Vec<Value> = child_rows.iter().map(serialize_child_chunk_row).collect();
-    Ok(Json(serialize_segment_row(&updated, children)))
+    let serialized = serialize_segment_by_id(&state.pool, dataset_id, document_id, segment_id).await?;
+    Ok(Json(serialized))
 }
 
 async fn delete_segment(
@@ -3384,8 +3102,10 @@ async fn delete_segment(
     headers: HeaderMap,
     Path((dataset_id, document_id, segment_id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<StatusCode, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
+
+    remove_segment_from_index(&state, dataset_id, segment_id).await?;
 
     let mut transaction = state
         .pool
@@ -3422,6 +3142,8 @@ async fn delete_segment(
         .commit()
         .await
         .map_err(|error| PluginError::internal(format!("提交删除分段事务失败：{error}")))?;
+
+    refresh_document_stats(&state.pool, document_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3430,7 +3152,7 @@ async fn list_child_chunks(
     headers: HeaderMap,
     Path((dataset_id, document_id, segment_id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_view(&state.pool, &caller, dataset_id).await?;
     let rows = sqlx::query(
         "SELECT id, segment_id, position, content, word_count, chunk_type, created_at, updated_at
@@ -3448,13 +3170,33 @@ async fn list_child_chunks(
     Ok(Json(Value::Array(items)))
 }
 
+async fn load_segment_keywords(pool: &PgPool, segment_id: Uuid) -> Option<Vec<String>> {
+    let raw: Option<Value> =
+        sqlx::query_scalar("SELECT keywords FROM public.knowledge_segment WHERE id = $1 LIMIT 1")
+            .bind(segment_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let list: Vec<String> = raw
+        .and_then(|value| value.as_array().cloned())
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if list.is_empty() { None } else { Some(list) }
+}
+
 async fn create_child_chunk(
     State(state): State<Arc<KnowledgePluginState>>,
     headers: HeaderMap,
     Path((dataset_id, document_id, segment_id)): Path<(Uuid, Uuid, Uuid)>,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
     let content = payload
         .get("content")
@@ -3494,6 +3236,16 @@ async fn create_child_chunk(
     .await
     .map_err(|error| PluginError::internal(format!("创建子分段失败：{error}")))?;
 
+    let existing_keywords = load_segment_keywords(&state.pool, segment_id).await;
+    index_single_segment(
+        &state,
+        dataset_id,
+        document_id,
+        segment_id,
+        existing_keywords.as_deref(),
+    )
+    .await?;
+
     Ok((StatusCode::CREATED, Json(serialize_child_chunk_row(&row))))
 }
 
@@ -3503,7 +3255,7 @@ async fn update_child_chunk(
     Path((dataset_id, document_id, segment_id, child_id)): Path<(Uuid, Uuid, Uuid, Uuid)>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
     let content = payload
         .get("content")
@@ -3531,6 +3283,16 @@ async fn update_child_chunk(
     .map_err(|error| PluginError::internal(format!("更新子分段失败：{error}")))?
     .ok_or_else(|| PluginError::not_found("子分段不存在。"))?;
 
+    let existing_keywords = load_segment_keywords(&state.pool, segment_id).await;
+    index_single_segment(
+        &state,
+        dataset_id,
+        document_id,
+        segment_id,
+        existing_keywords.as_deref(),
+    )
+    .await?;
+
     Ok(Json(serialize_child_chunk_row(&row)))
 }
 
@@ -3539,19 +3301,44 @@ async fn delete_child_chunk(
     headers: HeaderMap,
     Path((dataset_id, document_id, segment_id, child_id)): Path<(Uuid, Uuid, Uuid, Uuid)>,
 ) -> Result<StatusCode, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
-    let _ = sqlx::query(
+
+    let removed_node_id: Option<String> = sqlx::query_scalar(
         "DELETE FROM public.knowledge_child_chunk
-         WHERE id = $1 AND dataset_id = $2 AND document_id = $3 AND segment_id = $4",
+         WHERE id = $1 AND dataset_id = $2 AND document_id = $3 AND segment_id = $4
+         RETURNING index_node_id",
     )
     .bind(child_id)
     .bind(dataset_id)
     .bind(document_id)
     .bind(segment_id)
-    .execute(&state.pool)
+    .fetch_optional(&state.pool)
     .await
     .map_err(|error| PluginError::internal(format!("删除子分段失败：{error}")))?;
+
+    if let Some(node_id) = removed_node_id
+        && !node_id.is_empty()
+    {
+        let runtime_config = load_runtime_global_config(&state).await?;
+        let vector_store = VectorStore::from_config(&runtime_config.vector_store)
+            .map_err(PluginError::bad_request)?;
+        vector_store
+            .delete_by_node_ids(&state.pool, &state.http_client, dataset_id, &[node_id])
+            .await
+            .map_err(PluginError::bad_gateway)?;
+    }
+
+    let existing_keywords = load_segment_keywords(&state.pool, segment_id).await;
+    index_single_segment(
+        &state,
+        dataset_id,
+        document_id,
+        segment_id,
+        existing_keywords.as_deref(),
+    )
+    .await?;
+
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3560,7 +3347,7 @@ async fn list_metadata(
     headers: HeaderMap,
     Path(dataset_id): Path<Uuid>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_view(&state.pool, &caller, dataset_id).await?;
     let built_in_field_enabled: bool = sqlx::query_scalar(
         "SELECT built_in_field_enabled FROM public.knowledge_dataset WHERE id = $1 LIMIT 1",
@@ -3607,7 +3394,7 @@ async fn create_metadata(
     Path(dataset_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
     let name = payload
         .get("name")
@@ -3643,10 +3430,10 @@ async fn create_metadata(
     .execute(&state.pool)
     .await
     .map_err(|error| {
-        if let sqlx::Error::Database(database_error) = &error {
-            if database_error.code().as_deref() == Some("23505") {
-                return PluginError::bad_request(format!("元数据字段 '{truncated_name}' 已存在。"));
-            }
+        if let sqlx::Error::Database(database_error) = &error
+            && database_error.code().as_deref() == Some("23505")
+        {
+            return PluginError::bad_request(format!("元数据字段 '{truncated_name}' 已存在。"));
         }
         PluginError::internal(format!("创建元数据字段失败：{error}"))
     })?;
@@ -3668,7 +3455,7 @@ async fn update_metadata(
     Path((dataset_id, field_id)): Path<(Uuid, Uuid)>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
     let name = payload
         .get("name")
@@ -3730,7 +3517,7 @@ async fn delete_metadata(
     headers: HeaderMap,
     Path((dataset_id, field_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
     let field_name: Option<String> = sqlx::query_scalar(
         "DELETE FROM public.knowledge_metadata_field WHERE id = $1 AND dataset_id = $2 RETURNING name",
@@ -3761,7 +3548,7 @@ async fn batch_update_document_metadata(
     Path(dataset_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_manage(&state.pool, &caller, dataset_id).await?;
     let operations = payload
         .get("operation_data")
@@ -3798,7 +3585,7 @@ async fn batch_update_document_metadata(
     Ok(Json(json!({ "updated_count": updated_count })))
 }
 
-async fn load_dataset_retrieval_context(
+pub async fn load_dataset_retrieval_context(
     pool: &PgPool,
     dataset_id: Uuid,
 ) -> Result<DatasetRetrievalContext, PluginError> {
@@ -3833,7 +3620,7 @@ async fn hit_testing(
     Path(dataset_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_view(&state.pool, &caller, dataset_id).await?;
     let query = payload
         .get("query")
@@ -3849,10 +3636,10 @@ async fn hit_testing(
         .filter(|value| value.is_object())
         .cloned()
         .unwrap_or_else(|| json!({}));
-    if let Some(top_k) = payload.get("top_k").and_then(Value::as_u64) {
-        if let Some(object) = retrieval_override.as_object_mut() {
-            object.insert("top_k".to_string(), json!(top_k));
-        }
+    if let Some(top_k) = payload.get("top_k").and_then(Value::as_u64)
+        && let Some(object) = retrieval_override.as_object_mut()
+    {
+        object.insert("top_k".to_string(), json!(top_k));
     }
     let metadata_conditions = payload
         .get("metadata_filtering_conditions")
@@ -3860,14 +3647,14 @@ async fn hit_testing(
         .filter(|value| value.is_object());
 
     let context = load_dataset_retrieval_context(&state.pool, dataset_id).await?;
-    let (config, secrets) = load_global_config_with_secrets(&state).await?;
-    let runtime_providers = build_runtime_provider_config(&config, &secrets);
+    let runtime_config = load_runtime_global_config(&state).await?;
 
     let records = retrieve_dataset_from_pg(
         &state.pool,
         &state.http_client,
+        &state.host_url,
         &context,
-        &runtime_providers,
+        &runtime_config,
         query,
         Some(&retrieval_override),
         metadata_conditions,
@@ -3890,7 +3677,7 @@ async fn list_queries(
     headers: HeaderMap,
     Path(dataset_id): Path<Uuid>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let _ = require_dataset_view(&state.pool, &caller, dataset_id).await?;
     let rows = sqlx::query(
         "SELECT q.id, q.content, q.source, q.retrieval_params, q.hit_count, q.latency_ms,
@@ -3923,7 +3710,7 @@ async fn list_queries(
                 String::new()
             };
             let avatar_url = created_by_id
-                .map(|uid| format_user_avatar_url(uid, &avatar_file))
+                .map(|user_id| format_user_avatar_url(user_id, &avatar_file))
                 .unwrap_or_default();
             let created_at: Option<DateTime<Utc>> = row.try_get("created_at").ok();
             json!({
@@ -3972,7 +3759,9 @@ async fn serialize_external_apis(
 
     let mut bindings_by_api: HashMap<Uuid, Vec<Value>> = HashMap::new();
     for row in binding_rows {
-        let api_id: Uuid = row.try_get("external_api_id").unwrap_or_else(|_| Uuid::nil());
+        let api_id: Uuid = row
+            .try_get("external_api_id")
+            .unwrap_or_else(|_| Uuid::nil());
         let dataset_id: Uuid = row.try_get("dataset_id").unwrap_or_else(|_| Uuid::nil());
         bindings_by_api.entry(api_id).or_default().push(json!({
             "dataset_id": dataset_id.to_string(),
@@ -4009,29 +3798,48 @@ async fn list_external_apis(
     headers: HeaderMap,
     Query(query): Query<ExternalApiListQuery>,
 ) -> Result<Json<Value>, PluginError> {
-    let _caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let project_id = match query
         .project_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(raw) => Some(
-            raw.parse::<i32>()
-                .map_err(|_| PluginError::bad_request("无效的 project_id。"))?,
-        ),
+        Some(raw) => {
+            let parsed = raw
+                .parse::<i32>()
+                .map_err(|_| PluginError::bad_request("无效的 project_id。"))?;
+            require_project_action(&state.pool, &caller, parsed, "knowledge.view").await?;
+            Some(parsed)
+        }
         None => None,
     };
 
-    let rows = sqlx::query(
-        "SELECT id, project_id, name, description, endpoint, api_key_encrypted, created_at, updated_at
-         FROM public.knowledge_external_api
-         WHERE ($1::int4 IS NULL OR project_id = $1 OR project_id IS NULL)
-         ORDER BY updated_at DESC",
-    )
-    .bind(project_id)
-    .fetch_all(&state.pool)
-    .await
+    let rows = if caller.is_platform_owner() || project_id.is_some() {
+        sqlx::query(
+            "SELECT id, project_id, name, description, endpoint, api_key_encrypted, created_at, updated_at
+             FROM public.knowledge_external_api
+             WHERE ($1::int4 IS NULL OR project_id = $1 OR project_id IS NULL)
+             ORDER BY updated_at DESC",
+        )
+        .bind(project_id)
+        .fetch_all(&state.pool)
+        .await
+    } else {
+        let viewable: Vec<i32> = list_user_project_ids(&state.pool, &caller, "knowledge.view")
+            .await?
+            .into_iter()
+            .collect();
+        sqlx::query(
+            "SELECT id, project_id, name, description, endpoint, api_key_encrypted, created_at, updated_at
+             FROM public.knowledge_external_api
+             WHERE project_id IS NULL OR project_id = ANY($1)
+             ORDER BY updated_at DESC",
+        )
+        .bind(&viewable)
+        .fetch_all(&state.pool)
+        .await
+    }
     .map_err(|error| PluginError::internal(format!("查询外部知识库 API 失败：{error}")))?;
 
     let items = serialize_external_apis(&state.pool, &rows).await?;
@@ -4043,14 +3851,14 @@ async fn create_external_api(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let project_id = payload
         .get("project_id")
         .and_then(|value| value.as_i64().map(|id| id as i32));
     if let Some(target_project) = project_id {
-        require_project_rank(&state.pool, &caller, target_project, 2).await?;
-    } else if !caller.can_manage_plugins() {
-        return Err(PluginError::forbidden("创建全局外部知识库 API 需要插件管理权限。"));
+        require_project_action(&state.pool, &caller, target_project, "knowledge.manage").await?;
+    } else {
+        require_platform_permission(&state.pool, &caller, "platform.plugin_manage").await?;
     }
 
     let name = payload
@@ -4067,11 +3875,11 @@ async fn create_external_api(
     if name.is_empty() {
         return Err(PluginError::bad_request("外部知识库 API 名称不能为空。"));
     }
-    if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
-        return Err(PluginError::bad_request(
-            "Endpoint 必须以 http:// 或 https:// 开头。",
-        ));
-    }
+    let runtime_config = load_runtime_global_config(&state).await?;
+    let _ = validate_outbound_url(endpoint, true, &runtime_config.web_crawler.allowed_hosts)
+        .await
+        .map_err(PluginError::bad_request)?;
+
     let raw_key = payload
         .get("api_key")
         .and_then(Value::as_str)
@@ -4111,7 +3919,7 @@ async fn update_external_api(
     Path(api_id): Path<Uuid>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let existing = sqlx::query(
         "SELECT project_id, name, description, endpoint, api_key_encrypted
          FROM public.knowledge_external_api WHERE id = $1 LIMIT 1",
@@ -4124,9 +3932,9 @@ async fn update_external_api(
 
     let project_id: Option<i32> = existing.try_get("project_id").ok().flatten();
     if let Some(target_project) = project_id {
-        require_project_rank(&state.pool, &caller, target_project, 2).await?;
-    } else if !caller.can_manage_plugins() {
-        return Err(PluginError::forbidden("更新全局外部知识库 API 需要插件管理权限。"));
+        require_project_action(&state.pool, &caller, target_project, "knowledge.manage").await?;
+    } else {
+        require_platform_permission(&state.pool, &caller, "platform.plugin_manage").await?;
     }
 
     let mut name: String = existing.try_get("name").unwrap_or_default();
@@ -4141,27 +3949,26 @@ async fn update_external_api(
         }
         name = trimmed.chars().take(255).collect();
     }
-    if let Some(raw_desc) = payload.get("description").and_then(Value::as_str) {
-        description = raw_desc.trim().to_string();
+    if let Some(raw_description) = payload.get("description").and_then(Value::as_str) {
+        description = raw_description.trim().to_string();
     }
     if let Some(raw_endpoint) = payload.get("endpoint").and_then(Value::as_str) {
         let trimmed = raw_endpoint.trim().trim_end_matches('/');
-        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-            return Err(PluginError::bad_request(
-                "Endpoint 必须以 http:// 或 https:// 开头。",
-            ));
-        }
+        let runtime_config = load_runtime_global_config(&state).await?;
+        let _ = validate_outbound_url(trimmed, true, &runtime_config.web_crawler.allowed_hosts)
+            .await
+            .map_err(PluginError::bad_request)?;
         endpoint = trimmed.chars().take(1024).collect();
     }
-    if let Some(raw_key) = payload.get("api_key").and_then(Value::as_str) {
-        if raw_key != SECRET_MASK {
-            let trimmed = raw_key.trim();
-            api_key_encrypted = if trimmed.is_empty() {
-                String::new()
-            } else {
-                encrypt_secret_text(&state.http_client, &state.host_url, trimmed).await?
-            };
-        }
+    if let Some(raw_key) = payload.get("api_key").and_then(Value::as_str)
+        && raw_key != SECRET_MASK
+    {
+        let trimmed = raw_key.trim();
+        api_key_encrypted = if trimmed.is_empty() {
+            String::new()
+        } else {
+            encrypt_secret_text(&state.http_client, &state.host_url, trimmed).await?
+        };
     }
 
     let updated = sqlx::query(
@@ -4188,7 +3995,7 @@ async fn delete_external_api(
     headers: HeaderMap,
     Path(api_id): Path<Uuid>,
 ) -> Result<StatusCode, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let project_id: Option<Option<i32>> = sqlx::query_scalar(
         "SELECT project_id FROM public.knowledge_external_api WHERE id = $1 LIMIT 1",
     )
@@ -4199,10 +4006,10 @@ async fn delete_external_api(
     let Some(target_project) = project_id else {
         return Err(PluginError::not_found("外部知识库 API 不存在。"));
     };
-    if let Some(pid) = target_project {
-        require_project_rank(&state.pool, &caller, pid, 2).await?;
-    } else if !caller.can_manage_plugins() {
-        return Err(PluginError::forbidden("删除全局外部知识库 API 需要插件管理权限。"));
+    if let Some(target_project_id) = target_project {
+        require_project_action(&state.pool, &caller, target_project_id, "knowledge.manage").await?;
+    } else {
+        require_platform_permission(&state.pool, &caller, "platform.plugin_manage").await?;
     }
 
     let has_bindings: bool = sqlx::query_scalar(
@@ -4231,12 +4038,12 @@ async fn create_external_dataset(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let project_id = payload
         .get("project_id")
         .and_then(|value| value.as_i64().map(|id| id as i32))
         .ok_or_else(|| PluginError::bad_request("无效的 project_id。"))?;
-    require_project_rank(&state.pool, &caller, project_id, 2).await?;
+    require_project_action(&state.pool, &caller, project_id, "knowledge.manage").await?;
 
     let name = payload
         .get("name")
@@ -4261,15 +4068,19 @@ async fn create_external_dataset(
     let external_api_id = Uuid::parse_str(api_id_str)
         .map_err(|_| PluginError::bad_request("无效的 external_knowledge_api_id。"))?;
 
-    let api_exists: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM public.knowledge_external_api WHERE id = $1 LIMIT 1",
+    let api_row = sqlx::query(
+        "SELECT id, project_id FROM public.knowledge_external_api WHERE id = $1 LIMIT 1",
     )
     .bind(external_api_id)
     .fetch_optional(&state.pool)
     .await
-    .map_err(|error| PluginError::internal(format!("查询外部知识库 API 失败：{error}")))?;
-    if api_exists.is_none() {
-        return Err(PluginError::not_found("外部知识库 API 不存在。"));
+    .map_err(|error| PluginError::internal(format!("查询外部知识库 API 失败：{error}")))?
+    .ok_or_else(|| PluginError::not_found("外部知识库 API 不存在。"))?;
+    let api_project_id: Option<i32> = api_row.try_get("project_id").ok().flatten();
+    if let Some(bound_project) = api_project_id
+        && bound_project != project_id
+    {
+        return Err(PluginError::forbidden("外部知识库 API 不属于目标项目。"));
     }
 
     let dataset_id = Uuid::now_v7();
@@ -4335,75 +4146,41 @@ async fn create_external_dataset(
     Ok((StatusCode::CREATED, Json(serialized)))
 }
 
-async fn forward_host_service(
-    state: &KnowledgePluginState,
-    headers: &HeaderMap,
-    service_name: &str,
-    method: &str,
-    payload: Value,
-) -> Result<Value, PluginError> {
-    let trimmed_host = state.host_url.trim().trim_end_matches('/');
-    if trimmed_host.is_empty() {
-        return Err(PluginError::bad_gateway(format!(
-            "宿主服务网格未配置，无法调用 {service_name}。"
-        )));
-    }
-    let url = format!("{trimmed_host}/_internal/host/services/{service_name}/call");
-    let mut request = state
-        .http_client
-        .post(&url)
-        .timeout(Duration::from_secs(15))
-        .json(&json!({ "method": method, "payload": payload }));
-    for header_name in ["x-tasknexus-user-id", "x-tasknexus-username", "x-tasknexus-role"] {
-        if let Some(value) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
-            request = request.header(header_name, value);
-        }
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| PluginError::bad_gateway(format!("调用跨插件服务 {service_name} 失败：{error}")))?;
-    if !response.status().is_success() {
-        let text = response.text().await.unwrap_or_default();
-        return Err(PluginError::bad_gateway(format!(
-            "跨插件服务 {service_name} 返回异常：{text}"
-        )));
-    }
-    response
-        .json::<Value>()
-        .await
-        .map_err(|error| PluginError::bad_gateway(format!("解析跨插件服务响应失败：{error}")))
-}
-
 async fn list_gitlab_repositories(
     State(state): State<Arc<KnowledgePluginState>>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let project_id = query
         .get("project_id")
         .and_then(|value| value.trim().parse::<i32>().ok())
         .ok_or_else(|| PluginError::bad_request("无效的 project_id。"))?;
-    require_project_rank(&state.pool, &caller, project_id, 2).await?;
-    match forward_host_service(
-        &state,
-        &headers,
+    require_project_action(&state.pool, &caller, project_id, "knowledge.manage").await?;
+    let caller_headers = CallerForwardHeaders::from_headers(&headers);
+    let raw = call_host_plugin_service(
+        &state.http_client,
+        &state.host_url,
+        &caller_headers,
         "gitlab.repositories",
         "list_repositories",
         json!({
             "project_id": project_id,
             "search": query.get("search").cloned().unwrap_or_default(),
-            "page": query.get("page").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1),
-            "per_page": query.get("per_page").and_then(|v| v.parse::<i64>().ok()).unwrap_or(50)
+            "page": query.get("page").and_then(|value| value.parse::<i64>().ok()).unwrap_or(1),
+            "per_page": query.get("per_page").and_then(|value| value.parse::<i64>().ok()).unwrap_or(50)
         }),
     )
     .await
-    {
-        Ok(value) if value.is_array() => Ok(Json(json!({ "items": value }))),
-        Ok(value) => Ok(Json(value)),
-        Err(_) => Ok(Json(json!({ "items": [] }))),
-    }
+    .map_err(PluginError::bad_gateway)?;
+
+    let items = raw
+        .as_array()
+        .or_else(|| raw.get("items").and_then(Value::as_array))
+        .or_else(|| raw.get("repositories").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+    Ok(Json(json!({ "items": items })))
 }
 
 async fn list_gitlab_tree(
@@ -4411,19 +4188,38 @@ async fn list_gitlab_tree(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let project_id = query
         .get("project_id")
         .and_then(|value| value.trim().parse::<i32>().ok())
         .ok_or_else(|| PluginError::bad_request("无效的 project_id。"))?;
-    require_project_rank(&state.pool, &caller, project_id, 2).await?;
+    require_project_action(&state.pool, &caller, project_id, "knowledge.manage").await?;
     let repository_id = query
         .get("repository_id")
-        .filter(|value| !value.trim().is_empty())
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| PluginError::bad_request("缺少 repository_id 参数。"))?;
-    match forward_host_service(
-        &state,
-        &headers,
+    let caller_headers = CallerForwardHeaders::from_headers(&headers);
+
+    let branches_raw = call_host_plugin_service(
+        &state.http_client,
+        &state.host_url,
+        &caller_headers,
+        "gitlab.repositories",
+        "list_branches",
+        json!({
+            "project_id": project_id,
+            "repository_id": repository_id
+        }),
+    )
+    .await
+    .map_err(PluginError::bad_gateway)?;
+
+    let tree_raw = call_host_plugin_service(
+        &state.http_client,
+        &state.host_url,
+        &caller_headers,
         "gitlab.repositories",
         "list_tree",
         json!({
@@ -4431,14 +4227,13 @@ async fn list_gitlab_tree(
             "repository_id": repository_id,
             "ref": query.get("ref").cloned().unwrap_or_default(),
             "path": query.get("path").cloned().unwrap_or_default(),
-            "recursive": query.get("recursive").map(|v| v != "false").unwrap_or(true)
+            "recursive": query.get("recursive").map(|value| value != "false").unwrap_or(true)
         }),
     )
     .await
-    {
-        Ok(value) => Ok(Json(value)),
-        Err(_) => Ok(Json(json!({ "branches": [], "entries": [] }))),
-    }
+    .map_err(PluginError::bad_gateway)?;
+
+    Ok(Json(normalize_gitlab_tree_response(&branches_raw, &tree_raw)))
 }
 
 async fn list_feishu_wiki_children(
@@ -4446,20 +4241,23 @@ async fn list_feishu_wiki_children(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
     let project_id = query
         .get("project_id")
         .and_then(|value| value.trim().parse::<i32>().ok())
         .ok_or_else(|| PluginError::bad_request("无效的 project_id。"))?;
-    require_project_rank(&state.pool, &caller, project_id, 2).await?;
+    require_project_action(&state.pool, &caller, project_id, "knowledge.manage").await?;
     let space_id = query
         .get("space_id")
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| PluginError::bad_request("请提供飞书知识空间 space_id。"))?;
-    match forward_host_service(
-        &state,
-        &headers,
+    let caller_headers = CallerForwardHeaders::from_headers(&headers);
+
+    let raw = call_host_plugin_service(
+        &state.http_client,
+        &state.host_url,
+        &caller_headers,
         "feishu.docs",
         "list_wiki_children",
         json!({
@@ -4469,11 +4267,15 @@ async fn list_feishu_wiki_children(
         }),
     )
     .await
-    {
-        Ok(value) if value.is_array() => Ok(Json(json!({ "nodes": value }))),
-        Ok(value) => Ok(Json(value)),
-        Err(_) => Ok(Json(json!({ "nodes": [] }))),
-    }
+    .map_err(PluginError::bad_gateway)?;
+
+    let nodes = raw
+        .as_array()
+        .or_else(|| raw.get("nodes").and_then(Value::as_array))
+        .or_else(|| raw.get("items").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+    Ok(Json(json!({ "nodes": nodes })))
 }
 
 async fn admin_test_embedding(
@@ -4481,10 +4283,9 @@ async fn admin_test_embedding(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
-    if !caller.can_manage_plugins() {
-        return Err(PluginError::forbidden("测试 Embedding 接口需要插件管理权限。"));
-    }
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
+    require_platform_permission(&state.pool, &caller, "platform.plugin_manage").await?;
+
     let provider_id = payload
         .get("provider_id")
         .and_then(Value::as_str)
@@ -4508,24 +4309,25 @@ async fn admin_test_embedding(
         .unwrap_or("")
         .trim()
         .to_string();
+    let mut dimensions: Option<i32> = payload
+        .get("dimensions")
+        .and_then(Value::as_i64)
+        .map(|value| value as i32);
 
     if base_url.is_empty() || api_key == SECRET_MASK {
-        let (config, secrets) = load_global_config_with_secrets(&state).await?;
-        let runtime = build_runtime_provider_config(&config, &secrets);
-        let target_id = if provider_id.is_empty() {
-            runtime.default_embedding_provider.as_str()
-        } else {
-            provider_id
-        };
-        let found = runtime
-            .embedding_providers
-            .iter()
-            .find(|(id, _, _, _, _)| id == target_id)
-            .ok_or_else(|| PluginError::bad_request(format!("未找到已启用的 Embedding 模型源：{target_id}。")))?;
-        base_url = found.1.clone();
-        api_key = found.2.clone();
+        let runtime_config = load_runtime_global_config(&state).await?;
+        let (resolved_provider, resolved_model) = runtime_config
+            .resolve_embedding_provider(provider_id, &model)
+            .map_err(PluginError::bad_request)?;
+        if base_url.is_empty() {
+            base_url = resolved_provider.base_url;
+        }
+        api_key = resolved_provider.api_key;
         if model.is_empty() {
-            model = found.3.first().cloned().unwrap_or_default();
+            model = resolved_model;
+        }
+        if dimensions.is_none() {
+            dimensions = resolved_provider.dimensions;
         }
     }
     if model.is_empty() {
@@ -4538,7 +4340,9 @@ async fn admin_test_embedding(
         &api_key,
         &model,
         &["TaskNexus 知识库连通性测试".to_string()],
+        1,
         15,
+        dimensions,
     )
     .await
     .map_err(PluginError::bad_gateway)?;
@@ -4555,10 +4359,9 @@ async fn admin_test_rerank(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
-    if !caller.can_manage_plugins() {
-        return Err(PluginError::forbidden("测试 Rerank 接口需要插件管理权限。"));
-    }
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
+    require_platform_permission(&state.pool, &caller, "platform.plugin_manage").await?;
+
     let provider_id = payload
         .get("provider_id")
         .and_then(Value::as_str)
@@ -4585,22 +4388,16 @@ async fn admin_test_rerank(
         .to_string();
 
     if base_url.is_empty() || api_key == SECRET_MASK {
-        let (config, secrets) = load_global_config_with_secrets(&state).await?;
-        let runtime = build_runtime_provider_config(&config, &secrets);
-        let target_id = if provider_id.is_empty() {
-            runtime.default_rerank_provider.as_str()
-        } else {
-            provider_id
-        };
-        let found = runtime
-            .rerank_providers
-            .iter()
-            .find(|(id, _, _, _, _)| id == target_id)
-            .ok_or_else(|| PluginError::bad_request(format!("未找到已启用的 Rerank 模型源：{target_id}。")))?;
-        base_url = found.1.trim_end_matches('/').to_string();
-        api_key = found.2.clone();
+        let runtime_config = load_runtime_global_config(&state).await?;
+        let (resolved_provider, resolved_model) = runtime_config
+            .resolve_rerank_provider(provider_id, &model)
+            .map_err(PluginError::bad_request)?;
+        if base_url.is_empty() {
+            base_url = resolved_provider.base_url.trim_end_matches('/').to_string();
+        }
+        api_key = resolved_provider.api_key;
         if model.is_empty() {
-            model = found.3.first().cloned().unwrap_or_default();
+            model = resolved_model;
         }
     }
 
@@ -4630,7 +4427,8 @@ async fn admin_test_rerank(
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         return Err(PluginError::bad_gateway(format!(
-            "Rerank 接口返回异常（HTTP {status}）：{}",
+            "Rerank 接口返回异常（HTTP {}）：{}",
+            status.as_u16(),
             text.chars().take(300).collect::<String>()
         )));
     }
@@ -4640,25 +4438,65 @@ async fn admin_test_rerank(
 async fn admin_test_vector_store(
     State(state): State<Arc<KnowledgePluginState>>,
     headers: HeaderMap,
+    payload: Option<Json<Value>>,
 ) -> Result<Json<Value>, PluginError> {
-    let caller = resolve_caller(&state.pool, &headers).await?;
-    if !caller.can_manage_plugins() {
-        return Err(PluginError::forbidden("测试向量存储需要插件管理权限。"));
+    let caller = authenticate_http_caller(&state.pool, &headers, &state.internal_token).await?;
+    require_platform_permission(&state.pool, &caller, "platform.plugin_manage").await?;
+
+    let runtime_config = load_runtime_global_config(&state).await?;
+    let mut target_vector_config = runtime_config.vector_store.clone();
+    if let Some(Json(override_value)) = payload
+        && let Some(override_object) = override_value.as_object()
+        && !override_object.is_empty()
+    {
+        let backend = override_object
+            .get("backend")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&target_vector_config.backend)
+            .to_string();
+        let qdrant_url = override_object
+            .get("qdrant_url")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().trim_end_matches('/').to_string())
+            .unwrap_or_else(|| target_vector_config.qdrant_url.clone());
+        let qdrant_api_key = match override_object.get("qdrant_api_key").and_then(Value::as_str) {
+            Some(raw_key) if raw_key.trim() == SECRET_MASK => {
+                target_vector_config.qdrant_api_key.clone()
+            }
+            Some(raw_key) => raw_key.trim().to_string(),
+            None => target_vector_config.qdrant_api_key.clone(),
+        };
+        let qdrant_collection_prefix = override_object
+            .get("qdrant_collection_prefix")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| target_vector_config.qdrant_collection_prefix.clone());
+        let pgvector_table = override_object
+            .get("pgvector_table")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| target_vector_config.pgvector_table.clone());
+        target_vector_config = VectorStoreRuntimeConfig {
+            backend,
+            qdrant_url,
+            qdrant_api_key,
+            qdrant_collection_prefix,
+            pgvector_table,
+        };
     }
-    let (config, _) = load_global_config_with_secrets(&state).await?;
-    let backend = config
-        .pointer("/vector_store/backend")
-        .and_then(Value::as_str)
-        .unwrap_or("pg_builtin");
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM public.knowledge_vector_entry")
-        .fetch_one(&state.pool)
+
+    let store = VectorStore::from_config(&target_vector_config).map_err(PluginError::bad_request)?;
+    let probe = store
+        .health_check(&state.pool, &state.http_client)
         .await
-        .map_err(|error| PluginError::internal(format!("检查向量表状态失败：{error}")))?;
-    Ok(Json(json!({
-        "ok": true,
-        "backend": backend,
-        "detail": format!("PostgreSQL 内置向量存储就绪，当前已索引 {count} 条向量记录。")
-    })))
+        .map_err(PluginError::bad_gateway)?;
+    Ok(Json(probe))
 }
 
 async fn public_retrieval(
@@ -4666,7 +4504,7 @@ async fn public_retrieval(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
-    let caller = match resolve_caller(&state.pool, &headers).await {
+    let caller = match authenticate_http_caller(&state.pool, &headers, &state.internal_token).await {
         Ok(user) => user,
         Err(error) => return error.into_response(),
     };
@@ -4735,19 +4573,19 @@ async fn public_retrieval(
         .filter(|value| value.is_object());
 
     let context = match load_dataset_retrieval_context(&state.pool, dataset_id).await {
-        Ok(ctx) => ctx,
+        Ok(loaded) => loaded,
         Err(error) => return error.into_response(),
     };
-    let (config, secrets) = match load_global_config_with_secrets(&state).await {
-        Ok(pair) => pair,
+    let runtime_config = match load_runtime_global_config(&state).await {
+        Ok(loaded) => loaded,
         Err(error) => return error.into_response(),
     };
-    let runtime_providers = build_runtime_provider_config(&config, &secrets);
     let hits = match retrieve_dataset_from_pg(
         &state.pool,
         &state.http_client,
+        &state.host_url,
         &context,
-        &runtime_providers,
+        &runtime_config,
         query,
         Some(&Value::Object(override_map)),
         metadata_condition,
@@ -4800,729 +4638,4 @@ async fn public_retrieval(
         })
         .collect();
     Json(json!({ "records": records })).into_response()
-}
-
-async fn stream_scoped_mcp(
-    State(state): State<Arc<KnowledgePluginState>>,
-    headers: HeaderMap,
-    Path(lease_id): Path<String>,
-    Json(request): Json<Value>,
-) -> Response {
-    let bearer = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.trim().strip_prefix("Bearer ").or_else(|| text.trim().strip_prefix("bearer ")))
-        .map(str::trim)
-        .unwrap_or("");
-    if bearer.is_empty() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "detail": "缺少 Bearer 令牌。" })),
-        )
-            .into_response();
-    }
-    let token_hash = compute_text_hash(bearer);
-    let lease_row = sqlx::query(
-        "SELECT user_id::bigint AS user_id, dataset_ids
-         FROM public.knowledge_mcp_lease
-         WHERE lease_id = $1 AND token_hash = $2 AND revoked = false AND expires_at > NOW()
-         LIMIT 1",
-    )
-    .bind(&lease_id)
-    .bind(&token_hash)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten();
-    let Some(lease) = lease_row else {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "detail": "知识库 MCP 租约无效、已过期或已吊销。" })),
-        )
-            .into_response();
-    };
-    let lease_user_id: i64 = lease.try_get("user_id").unwrap_or_default();
-    let bound_ids: Vec<Uuid> = lease
-        .try_get::<Value, _>("dataset_ids")
-        .ok()
-        .and_then(|value| value.as_array().cloned())
-        .map(|items| {
-            items
-                .into_iter()
-                .filter_map(|item| item.as_str().and_then(|s| Uuid::parse_str(s).ok()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let request_id = request.get("id").cloned().unwrap_or(Value::Null);
-    let method = request
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if method == "notifications/initialized" {
-        return StatusCode::NO_CONTENT.into_response();
-    }
-    if method == "ping" {
-        return Json(json!({ "jsonrpc": "2.0", "id": request_id, "result": {} })).into_response();
-    }
-    if method == "initialize" {
-        return Json(json!({
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "tasknexus-knowledge", "version": PLUGIN_VERSION }
-            }
-        }))
-        .into_response();
-    }
-    if method == "tools/list" {
-        return Json(json!({
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "result": {
-                "tools": [
-                    { "name": "knowledge_list_bound", "description": "列出当前会话绑定的知识库" },
-                    { "name": "knowledge_search", "description": "检索知识库相关片段" },
-                    { "name": "knowledge_read_document", "description": "读取知识库文档全文" }
-                ]
-            }
-        }))
-        .into_response();
-    }
-    if method == "tools/call" {
-        let tool_name = request
-            .pointer("/params/name")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let arguments = request
-            .pointer("/params/arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-
-        let result_value = match tool_name {
-            "knowledge_list_bound" => {
-                let rows = sqlx::query(
-                    "SELECT id, name, description, doc_form
-                     FROM public.knowledge_dataset
-                     WHERE id = ANY($1)",
-                )
-                .bind(&bound_ids)
-                .fetch_all(&state.pool)
-                .await
-                .unwrap_or_default();
-                let datasets: Vec<Value> = rows
-                    .into_iter()
-                    .map(|row| {
-                        let id: Uuid = row.try_get("id").unwrap_or_else(|_| Uuid::nil());
-                        json!({
-                            "id": id.to_string(),
-                            "name": row.try_get::<String, _>("name").unwrap_or_default(),
-                            "description": row.try_get::<String, _>("description").unwrap_or_default(),
-                            "doc_form": row.try_get::<String, _>("doc_form").unwrap_or_default()
-                        })
-                    })
-                    .collect();
-                Ok(json!({ "datasets": datasets }))
-            }
-            "knowledge_search" => {
-                let query = arguments
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let top_k = arguments
-                    .get("top_k")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(3)
-                    .clamp(1, 20) as usize;
-                let (config, secrets) = load_global_config_with_secrets(&state)
-                    .await
-                    .unwrap_or_else(|_| (json!({}), json!({})));
-                let runtime_providers = build_runtime_provider_config(&config, &secrets);
-                let mut all_records = Vec::new();
-                for dataset_id in &bound_ids {
-                    if let Ok(context) = load_dataset_retrieval_context(&state.pool, *dataset_id).await {
-                        if let Ok(mut records) = retrieve_dataset_from_pg(
-                            &state.pool,
-                            &state.http_client,
-                            &context,
-                            &runtime_providers,
-                            query,
-                            Some(&json!({ "top_k": top_k })),
-                            None,
-                            "mcp",
-                            Some(lease_user_id),
-                            true,
-                            true,
-                        )
-                        .await
-                        {
-                            all_records.append(&mut records);
-                        }
-                    }
-                }
-                all_records.sort_by(|left, right| {
-                    let left_score = left.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                    let right_score = right.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                    right_score.total_cmp(&left_score)
-                });
-                all_records.truncate(top_k);
-                Ok(json!({ "query": query, "records": all_records }))
-            }
-            "knowledge_read_document" => {
-                let doc_id = arguments
-                    .get("document_id")
-                    .and_then(Value::as_str)
-                    .and_then(|text| Uuid::parse_str(text.trim()).ok());
-                match doc_id {
-                    Some(document_id) => {
-                        let doc_name: Option<String> = sqlx::query_scalar(
-                            "SELECT name FROM public.knowledge_document
-                             WHERE id = $1 AND dataset_id = ANY($2) LIMIT 1",
-                        )
-                        .bind(document_id)
-                        .bind(&bound_ids)
-                        .fetch_optional(&state.pool)
-                        .await
-                        .ok()
-                        .flatten();
-                        match doc_name {
-                            Some(name) => {
-                                let offset = arguments
-                                    .get("offset")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(0)
-                                    .max(0);
-                                let limit = arguments
-                                    .get("limit")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(20)
-                                    .clamp(1, 50);
-                                let rows = sqlx::query(
-                                    "SELECT position, content, answer
-                                     FROM public.knowledge_segment
-                                     WHERE document_id = $1 AND enabled = true
-                                     ORDER BY position ASC
-                                     OFFSET $2 LIMIT $3",
-                                )
-                                .bind(document_id)
-                                .bind(offset)
-                                .bind(limit)
-                                .fetch_all(&state.pool)
-                                .await
-                                .unwrap_or_default();
-                                let segments: Vec<Value> = rows
-                                    .into_iter()
-                                    .map(|row| {
-                                        json!({
-                                            "position": row.try_get::<i32, _>("position").unwrap_or(1),
-                                            "content": row.try_get::<String, _>("content").unwrap_or_default(),
-                                            "answer": row.try_get::<String, _>("answer").unwrap_or_default()
-                                        })
-                                    })
-                                    .collect();
-                                Ok(json!({
-                                    "document_id": document_id.to_string(),
-                                    "name": name,
-                                    "segments": segments
-                                }))
-                            }
-                            None => Err("文档不存在或不在当前会话授权范围内。".to_string()),
-                        }
-                    }
-                    None => Err("document_id 不能为空。".to_string()),
-                }
-            }
-            other => Err(format!("未知的工具名称：{other}")),
-        };
-
-        return match result_value {
-            Ok(data) => Json(json!({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": {
-                    "content": [{ "type": "text", "text": serde_json::to_string(&data).unwrap_or_default() }],
-                    "isError": false
-                }
-            }))
-            .into_response(),
-            Err(error) => Json(json!({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": {
-                    "content": [{ "type": "text", "text": error }],
-                    "isError": true
-                }
-            }))
-            .into_response(),
-        };
-    }
-
-    Json(json!({
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "error": { "code": -32601, "message": format!("不支持的方法：{method}") }
-    }))
-    .into_response()
-}
-
-async fn internal_call_mcp(
-    State(state): State<Arc<KnowledgePluginState>>,
-    headers: HeaderMap,
-    Path(tool_name): Path<String>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, PluginError> {
-    verify_internal(&headers, &state.internal_token)?;
-    let caller = resolve_optional_or_default_user(&state.pool, &headers).await?;
-    let arguments = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
-
-    match tool_name.as_str() {
-        "knowledge_list" => {
-            let project_id = arguments
-                .get("project_id")
-                .and_then(|value| value.as_i64().map(|id| id as i32));
-            let include_shared = arguments
-                .get("include_shared")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let scope = if include_shared { "all" } else { "project" };
-            let datasets =
-                query_accessible_datasets(&state.pool, &caller, project_id, scope, "").await?;
-            let brief: Vec<Value> = datasets
-                .into_iter()
-                .map(|item| {
-                    json!({
-                        "id": item["id"],
-                        "project_id": item["project_id"],
-                        "name": item["name"],
-                        "description": item["description"],
-                        "provider": item["provider"],
-                        "indexing_technique": item["indexing_technique"],
-                        "doc_form": item["doc_form"],
-                        "is_shared": item["is_shared"],
-                        "document_count": item["document_count"]
-                    })
-                })
-                .collect();
-            Ok(Json(json!({ "datasets": brief })))
-        }
-        "knowledge_retrieve" => {
-            let query = arguments
-                .get("query")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if query.is_empty() {
-                return Err(PluginError::bad_request("请提供检索 query 参数。"));
-            }
-            let mut dataset_ids: Vec<Uuid> = arguments
-                .get("dataset_ids")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().and_then(|s| Uuid::parse_str(s.trim()).ok()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if dataset_ids.is_empty() {
-                if let Some(single_id) = arguments
-                    .get("dataset_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s.trim()).ok())
-                {
-                    dataset_ids.push(single_id);
-                } else {
-                    let project_id = arguments
-                        .get("project_id")
-                        .and_then(|value| value.as_i64().map(|id| id as i32));
-                    let accessible =
-                        query_accessible_datasets(&state.pool, &caller, project_id, "all", "")
-                            .await?;
-                    for item in accessible {
-                        if let Some(id) = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .and_then(|s| Uuid::parse_str(s).ok())
-                        {
-                            dataset_ids.push(id);
-                        }
-                    }
-                }
-            }
-            let top_k = arguments
-                .get("top_k")
-                .and_then(Value::as_u64)
-                .unwrap_or(5)
-                .clamp(1, 20) as usize;
-            let mut override_map = Map::new();
-            override_map.insert("top_k".to_string(), json!(top_k));
-            if let Some(threshold) = arguments.get("score_threshold").and_then(Value::as_f64) {
-                override_map.insert("score_threshold_enabled".to_string(), json!(true));
-                override_map.insert("score_threshold".to_string(), json!(threshold));
-            }
-            let metadata_conditions = arguments
-                .get("metadata_conditions")
-                .filter(|value| value.is_object());
-            let (config, secrets) = load_global_config_with_secrets(&state).await?;
-            let runtime_providers = build_runtime_provider_config(&config, &secrets);
-
-            let mut all_records = Vec::new();
-            for dataset_id in dataset_ids {
-                if require_dataset_view(&state.pool, &caller, dataset_id)
-                    .await
-                    .is_err()
-                {
-                    continue;
-                }
-                let context = load_dataset_retrieval_context(&state.pool, dataset_id).await?;
-                let mut records = retrieve_dataset_from_pg(
-                    &state.pool,
-                    &state.http_client,
-                    &context,
-                    &runtime_providers,
-                    query,
-                    Some(&Value::Object(override_map.clone())),
-                    metadata_conditions,
-                    "mcp",
-                    Some(caller.id),
-                    true,
-                    true,
-                )
-                .await
-                .map_err(PluginError::bad_request)?;
-                all_records.append(&mut records);
-            }
-            all_records.sort_by(|left, right| {
-                let left_score = left.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                let right_score = right.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                right_score.total_cmp(&left_score)
-            });
-            all_records.truncate(top_k);
-            Ok(Json(json!({ "query": query, "records": all_records })))
-        }
-        "knowledge_get_document" => {
-            let document_id = arguments
-                .get("document_id")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s.trim()).ok())
-                .ok_or_else(|| PluginError::bad_request("请提供有效的 document_id 参数。"))?;
-            let doc_row = sqlx::query(
-                "SELECT id, dataset_id, name, data_source_type, word_count, doc_metadata
-                 FROM public.knowledge_document WHERE id = $1 LIMIT 1",
-            )
-            .bind(document_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|error| PluginError::internal(format!("查询文档失败：{error}")))?
-            .ok_or_else(|| PluginError::not_found("文档不存在。"))?;
-            let dataset_id: Uuid = doc_row.try_get("dataset_id").unwrap_or_else(|_| Uuid::nil());
-            let _ = require_dataset_view(&state.pool, &caller, dataset_id).await?;
-
-            let offset = arguments
-                .get("offset")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                .max(0);
-            let limit = arguments
-                .get("limit")
-                .and_then(Value::as_i64)
-                .unwrap_or(20)
-                .clamp(1, 50);
-            let segment_rows = sqlx::query(
-                "SELECT id, position, content, answer, keywords
-                 FROM public.knowledge_segment
-                 WHERE document_id = $1 AND enabled = true
-                 ORDER BY position ASC
-                 OFFSET $2 LIMIT $3",
-            )
-            .bind(document_id)
-            .bind(offset)
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(|error| PluginError::internal(format!("查询文档分段失败：{error}")))?;
-            let segments: Vec<Value> = segment_rows
-                .into_iter()
-                .map(|row| {
-                    let id: Uuid = row.try_get("id").unwrap_or_else(|_| Uuid::nil());
-                    json!({
-                        "id": id.to_string(),
-                        "position": row.try_get::<i32, _>("position").unwrap_or(1),
-                        "content": row.try_get::<String, _>("content").unwrap_or_default(),
-                        "answer": row.try_get::<String, _>("answer").unwrap_or_default(),
-                        "keywords": row.try_get::<Value, _>("keywords").unwrap_or_else(|_| json!([]))
-                    })
-                })
-                .collect();
-            Ok(Json(json!({
-                "document_id": document_id.to_string(),
-                "dataset_id": dataset_id.to_string(),
-                "name": doc_row.try_get::<String, _>("name").unwrap_or_default(),
-                "data_source_type": doc_row.try_get::<String, _>("data_source_type").unwrap_or_default(),
-                "word_count": doc_row.try_get::<i32, _>("word_count").unwrap_or(0),
-                "metadata": doc_row.try_get::<Value, _>("doc_metadata").unwrap_or_else(|_| json!({})),
-                "segments": segments
-            })))
-        }
-        other => Err(PluginError::not_found(format!(
-            "未知知识库 MCP 工具：{other}"
-        ))),
-    }
-}
-
-#[derive(Deserialize)]
-struct ServiceCallBody {
-    method: String,
-    #[serde(default)]
-    payload: Value,
-}
-
-async fn internal_service_call(
-    State(state): State<Arc<KnowledgePluginState>>,
-    headers: HeaderMap,
-    Path(service_name): Path<String>,
-    Json(body): Json<ServiceCallBody>,
-) -> Result<Json<Value>, PluginError> {
-    verify_internal(&headers, &state.internal_token)?;
-    let caller = resolve_optional_or_default_user(&state.pool, &headers).await?;
-
-    match (service_name.as_str(), body.method.as_str()) {
-        ("ai.context_provider.knowledge", "list_project_resources")
-        | ("knowledge.retrieval", "list_accessible_datasets") => {
-            let project_id = body
-                .payload
-                .get("project_id")
-                .and_then(|value| value.as_i64().map(|id| id as i32));
-            let datasets =
-                query_accessible_datasets(&state.pool, &caller, project_id, "all", "").await?;
-            let resources: Vec<Value> = datasets
-                .into_iter()
-                .map(|item| {
-                    json!({
-                        "id": item["id"],
-                        "project_id": item["project_id"],
-                        "name": item["name"],
-                        "description": item["description"],
-                        "provider": item["provider"],
-                        "indexing_technique": item["indexing_technique"],
-                        "doc_form": item["doc_form"],
-                        "is_shared": item["is_shared"],
-                        "document_count": item["document_count"]
-                    })
-                })
-                .collect();
-            Ok(Json(Value::Array(resources)))
-        }
-        ("knowledge.retrieval", "retrieve") => {
-            let query = body
-                .payload
-                .get("query")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let top_k = body
-                .payload
-                .get("top_k")
-                .and_then(Value::as_u64)
-                .unwrap_or(5)
-                .clamp(1, 20) as usize;
-            let dataset_ids: Vec<Uuid> = body
-                .payload
-                .get("dataset_ids")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().and_then(|s| Uuid::parse_str(s.trim()).ok()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let (config, secrets) = load_global_config_with_secrets(&state).await?;
-            let runtime_providers = build_runtime_provider_config(&config, &secrets);
-            let mut all_records = Vec::new();
-            for dataset_id in dataset_ids {
-                if require_dataset_view(&state.pool, &caller, dataset_id)
-                    .await
-                    .is_err()
-                {
-                    continue;
-                }
-                let context = load_dataset_retrieval_context(&state.pool, dataset_id).await?;
-                let mut records = retrieve_dataset_from_pg(
-                    &state.pool,
-                    &state.http_client,
-                    &context,
-                    &runtime_providers,
-                    query,
-                    Some(&json!({ "top_k": top_k })),
-                    body.payload.get("metadata_conditions"),
-                    "ai_chat",
-                    Some(caller.id),
-                    true,
-                    true,
-                )
-                .await
-                .map_err(PluginError::bad_request)?;
-                all_records.append(&mut records);
-            }
-            all_records.sort_by(|left, right| {
-                let left_score = left.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                let right_score = right.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                right_score.total_cmp(&left_score)
-            });
-            all_records.truncate(top_k);
-            let context_text = format_records_for_prompt(&all_records);
-            Ok(Json(json!({
-                "query": query,
-                "records": all_records,
-                "context_text": context_text
-            })))
-        }
-        ("ai.run_cleanup.knowledge", "cleanup") | ("knowledge.mcp", "revoke_lease") => {
-            if let Some(lease_id) = body.payload.get("lease_id").and_then(Value::as_str) {
-                let _ = sqlx::query(
-                    "UPDATE public.knowledge_mcp_lease SET revoked = true WHERE lease_id = $1",
-                )
-                .bind(lease_id.trim())
-                .execute(&state.pool)
-                .await;
-            }
-            Ok(Json(json!({ "ok": true })))
-        }
-        _ => Err(PluginError::not_found(format!(
-            "知识库插件不支持服务调用：{service_name}.{}",
-            body.method
-        ))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::rag::{bytes_to_vector, evaluate_metadata_condition};
-    use axum::body::Body;
-    use axum::http::Request;
-    use sqlx::postgres::PgPoolOptions;
-    use tower::ServiceExt;
-
-    #[test]
-    fn splits_text_and_encodes_vectors_roundtrip() {
-        let chunks = split_text_chunks("当 Pod 出现 CrashLoopBackOff 时请检查容器日志与内存上限配置。", 16, 4)
-            .unwrap();
-        assert!(chunks.len() >= 2);
-        let vector_a = compute_hashed_embedding("Pod CrashLoopBackOff 容器日志", 64);
-        let vector_b = compute_hashed_embedding("检查 Pod CrashLoopBackOff 日志配置", 64);
-        let encoded = vector_to_bytes(&vector_a);
-        let decoded = bytes_to_vector(&encoded);
-        assert_eq!(vector_a.len(), decoded.len());
-        let similarity = cosine_similarity(&decoded, &vector_b).unwrap();
-        assert!(similarity > 0.3);
-    }
-
-    #[test]
-    fn evaluates_metadata_filters_and_document_display_status() {
-        assert!(evaluate_metadata_condition(
-            Some(&json!("android")),
-            "is",
-            Some(&json!("android"))
-        ));
-        assert!(evaluate_metadata_condition(
-            Some(&json!(42)),
-            "≥",
-            Some(&json!(40))
-        ));
-        assert!(evaluate_metadata_condition(
-            Some(&json!("hello world")),
-            "contains",
-            Some(&json!("world"))
-        ));
-        assert!(evaluate_metadata_condition(None, "empty", None));
-
-        assert_eq!(
-            compute_document_display_status("completed", true, false, false),
-            "available"
-        );
-        assert_eq!(
-            compute_document_display_status("completed", false, false, false),
-            "disabled"
-        );
-        assert_eq!(
-            compute_document_display_status("completed", true, true, false),
-            "archived"
-        );
-        assert_eq!(
-            compute_document_display_status("indexing", true, false, true),
-            "paused"
-        );
-        assert_eq!(
-            compute_document_display_status("waiting", true, false, false),
-            "queuing"
-        );
-    }
-
-    #[test]
-    fn normalizes_retrieval_model_and_hierarchical_chunks() {
-        let model = normalized_retrieval_model("high_quality", &json!({ "top_k": 6 }));
-        assert_eq!(model["search_method"], json!("hybrid_search"));
-        assert_eq!(model["top_k"], json!(6));
-        assert_eq!(model["weights"]["vector_weight"], json!(0.7));
-
-        let rule = normalize_process_rule(None, "hierarchical_model");
-        let segments = split_into_prepared_segments(
-            "第一段内容第一行\n第一段内容第二行\n\n第二段内容测试",
-            "hierarchical_model",
-            &rule,
-            &[],
-            None,
-        );
-        assert_eq!(segments.len(), 1);
-        assert!(!segments[0].child_chunks.is_empty());
-    }
-
-    #[tokio::test]
-    async fn serves_health_and_rejects_unauthenticated_datasets() {
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgres://tasknexus:tasknexus@127.0.0.1:5432/tasknexus")
-            .unwrap();
-        let state = Arc::new(KnowledgePluginState::new(
-            pool,
-            String::new(),
-            "internal-secret".to_string(),
-            None,
-        ));
-        let service = build_service(state);
-
-        let health_response = service
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/_internal/health")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(health_response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(health_response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let payload: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(payload["plugin_id"], json!("knowledge"));
-
-        let unauth_response = service
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/knowledge/datasets/")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unauth_response.status(), StatusCode::UNAUTHORIZED);
-    }
 }
