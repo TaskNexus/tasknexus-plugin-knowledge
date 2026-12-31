@@ -18,6 +18,150 @@ pub const EXPIRED_MCP_LEASES_PROVIDER_KEY: &str = "expired_mcp_leases";
 pub const DEFAULT_BATCH_SIZE: usize = 200;
 pub const DEFAULT_MAX_ITEMS: i64 = 5000;
 
+const FK_POLICY_SQL: &str = r#"
+DO $$
+DECLARE
+    fk_record RECORD;
+    nullable_col RECORD;
+BEGIN
+    FOR nullable_col IN
+        SELECT cls.relname AS table_name
+        FROM pg_attribute a
+        JOIN pg_class cls ON cls.oid = a.attrelid
+        JOIN pg_namespace ns ON ns.oid = cls.relnamespace
+        WHERE ns.nspname = 'public'
+          AND a.attname = 'created_by_id'
+          AND a.attnotnull
+          AND NOT a.attisdropped
+          AND cls.relname IN (
+              'knowledge_dataset',
+              'knowledge_process_rule',
+              'knowledge_document',
+              'knowledge_segment',
+              'knowledge_child_chunk',
+              'knowledge_metadata_field',
+              'knowledge_external_api',
+              'knowledge_external_binding'
+          )
+    LOOP
+        EXECUTE format(
+            'ALTER TABLE public.%I ALTER COLUMN created_by_id DROP NOT NULL',
+            nullable_col.table_name
+        );
+    END LOOP;
+
+    FOR fk_record IN
+        SELECT
+            ns.nspname AS schema_name,
+            cls.relname AS table_name,
+            c.conname AS constraint_name,
+            att.attname AS column_name,
+            ref_cls.relname AS referenced_table_name,
+            ref_att.attname AS referenced_column_name,
+            c.condeferrable,
+            c.condeferred
+        FROM pg_constraint c
+        JOIN pg_class cls ON cls.oid = c.conrelid
+        JOIN pg_namespace ns ON ns.oid = cls.relnamespace
+        JOIN pg_class ref_cls ON ref_cls.oid = c.confrelid
+        JOIN pg_namespace ref_ns ON ref_ns.oid = ref_cls.relnamespace
+        JOIN pg_attribute att ON att.attrelid = c.conrelid AND att.attnum = c.conkey[1]
+        JOIN pg_attribute ref_att ON ref_att.attrelid = c.confrelid AND ref_att.attnum = c.confkey[1]
+        WHERE c.contype = 'f'
+          AND ns.nspname = 'public'
+          AND ref_ns.nspname = 'public'
+          AND c.confdeltype <> 'c'
+          AND array_length(c.conkey, 1) = 1
+          AND array_length(c.confkey, 1) = 1
+          AND (cls.relname, att.attname, ref_cls.relname) IN (
+              ('knowledge_dataset_permission', 'dataset_id', 'knowledge_dataset'),
+              ('knowledge_dataset_permission', 'user_id', 'users_user'),
+              ('knowledge_process_rule', 'dataset_id', 'knowledge_dataset'),
+              ('knowledge_document', 'dataset_id', 'knowledge_dataset'),
+              ('knowledge_segment', 'dataset_id', 'knowledge_dataset'),
+              ('knowledge_segment', 'document_id', 'knowledge_document'),
+              ('knowledge_child_chunk', 'dataset_id', 'knowledge_dataset'),
+              ('knowledge_child_chunk', 'document_id', 'knowledge_document'),
+              ('knowledge_child_chunk', 'segment_id', 'knowledge_segment'),
+              ('knowledge_vector_entry', 'dataset_id', 'knowledge_dataset'),
+              ('knowledge_vector_entry', 'document_id', 'knowledge_document'),
+              ('knowledge_keyword_index', 'dataset_id', 'knowledge_dataset'),
+              ('knowledge_keyword_index', 'document_id', 'knowledge_document'),
+              ('knowledge_keyword_index', 'segment_id', 'knowledge_segment'),
+              ('knowledge_metadata_field', 'dataset_id', 'knowledge_dataset'),
+              ('knowledge_query_log', 'dataset_id', 'knowledge_dataset'),
+              ('knowledge_external_binding', 'dataset_id', 'knowledge_dataset'),
+              ('knowledge_external_binding', 'external_api_id', 'knowledge_external_api'),
+              ('knowledge_mcp_lease', 'user_id', 'users_user')
+          )
+    LOOP
+        EXECUTE format(
+            'ALTER TABLE %I.%I DROP CONSTRAINT %I, ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES public.%I(%I) ON DELETE CASCADE%s',
+            fk_record.schema_name,
+            fk_record.table_name,
+            fk_record.constraint_name,
+            fk_record.constraint_name,
+            fk_record.column_name,
+            fk_record.referenced_table_name,
+            fk_record.referenced_column_name,
+            CASE
+                WHEN fk_record.condeferrable AND fk_record.condeferred THEN ' DEFERRABLE INITIALLY DEFERRED'
+                WHEN fk_record.condeferrable THEN ' DEFERRABLE INITIALLY IMMEDIATE'
+                ELSE ''
+            END
+        );
+    END LOOP;
+
+    FOR fk_record IN
+        SELECT
+            ns.nspname AS schema_name,
+            cls.relname AS table_name,
+            c.conname AS constraint_name,
+            att.attname AS column_name,
+            ref_cls.relname AS referenced_table_name,
+            ref_att.attname AS referenced_column_name,
+            c.condeferrable,
+            c.condeferred
+        FROM pg_constraint c
+        JOIN pg_class cls ON cls.oid = c.conrelid
+        JOIN pg_namespace ns ON ns.oid = cls.relnamespace
+        JOIN pg_class ref_cls ON ref_cls.oid = c.confrelid
+        JOIN pg_namespace ref_ns ON ref_ns.oid = ref_cls.relnamespace
+        JOIN pg_attribute att ON att.attrelid = c.conrelid AND att.attnum = c.conkey[1]
+        JOIN pg_attribute ref_att ON ref_att.attrelid = c.confrelid AND ref_att.attnum = c.confkey[1]
+        WHERE c.contype = 'f'
+          AND ns.nspname = 'public'
+          AND ref_ns.nspname = 'public'
+          AND c.confdeltype = 'a'
+          AND array_length(c.conkey, 1) = 1
+          AND array_length(c.confkey, 1) = 1
+          AND NOT att.attnotnull
+          AND cls.relname LIKE 'knowledge_%'
+    LOOP
+        EXECUTE format(
+            'ALTER TABLE %I.%I DROP CONSTRAINT %I, ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES public.%I(%I) ON DELETE SET NULL%s',
+            fk_record.schema_name,
+            fk_record.table_name,
+            fk_record.constraint_name,
+            fk_record.constraint_name,
+            fk_record.column_name,
+            fk_record.referenced_table_name,
+            fk_record.referenced_column_name,
+            CASE
+                WHEN fk_record.condeferrable AND fk_record.condeferred THEN ' DEFERRABLE INITIALLY DEFERRED'
+                WHEN fk_record.condeferrable THEN ' DEFERRABLE INITIALLY IMMEDIATE'
+                ELSE ''
+            END
+        );
+    END LOOP;
+END $$;
+"#;
+
+pub async fn ensure_fk_on_delete_policies(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(FK_POLICY_SQL).execute(pool).await?;
+    Ok(())
+}
+
 pub fn cleanup_provider_descriptors() -> Value {
     json!([
         {

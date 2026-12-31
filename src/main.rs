@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use axum::ServiceExt;
 use sqlx::postgres::PgPoolOptions;
+use tasknexus_plugin_knowledge::cleanup::ensure_fk_on_delete_policies;
 use tasknexus_plugin_knowledge::{KnowledgePluginState, build_service};
 use tracing::info;
 
@@ -74,6 +75,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .idle_timeout(std::time::Duration::from_secs(300))
         .connect(&database_url)
         .await?;
+    ensure_fk_on_delete_policies(&pool).await?;
     let state = Arc::new(KnowledgePluginState::new(
         pool,
         host_url,
